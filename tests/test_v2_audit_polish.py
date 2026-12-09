@@ -17,14 +17,19 @@ from ephysflow.cli_human.commands import collect_doctor_report
 from ephysflow.cli_human.excel_sheet import compile_experiment_sheet, read_excel_workbook, write_excel_workbook
 from ephysflow.config import load_config
 from ephysflow.contracts import validate_hardware_sorting_contract
-from ephysflow.core.bundle import load_canonical_bundle
+from ephysflow.core.bundle import _resolve_lfp_mask_constituents, load_canonical_bundle
 from ephysflow.downstream import (
     SUB_ANIMAL_CAUTION_MESSAGE,
     CustomAnalysisWriter,
     SubjectInferenceEngine,
     assert_inference_unit_table,
 )
-from ephysflow.lfp import compute_spike_field_ppc
+from ephysflow.lfp import (
+    compute_epoch_lfp_band_power,
+    compute_recording_lfp_products,
+    compute_spike_field_ppc,
+    pairwise_coupling_by_band,
+)
 from ephysflow.paths import RecordingLayout
 from ephysflow.review import export_unit_review, generate_cohort_review_html
 from ephysflow.sorting import _compute_unit_metrics_and_templates, extract_channel_mua_products
@@ -696,4 +701,168 @@ def test_v2_release_audit_fixes_config_reref_phase_psth_svg_and_mua_exposure(tmp
     # WB01 loses [3.0, 3.2] + 2*0.5 s pad + 2*0.01 s edge guard (~1.22 s) -> ~8.77 s
     assert (base_wb02 - base_wb01) > 1.15 and base_wb01 < 8.85, (
         f"WB01 valid_duration_s={base_wb01:.3f}s failed to account for 0.5s mask padding + 10ms MUA edge guard"
+    )
+
+
+def test_v2_first_release_polish_collinearity_multitaper_fallback_and_bipolar_ppc(tmp_path: Path) -> None:
+    """Verify v2.0.0 first-release polish:
+    1) Relative float32 collinearity floor in `pairwise_coupling_by_band` (zero spurious Orth-AEC/WPLI on zero-lag copies).
+    2) Explicit `psd_method_used` provenance when `psd_method='multitaper'` falls back to Welch on short spans.
+    3) Bipolar constituent channel mask resolution (`WB01-WB02` / `CA1-1-CA1-2`) in `spike_field_ppc`.
+    """
+    rng = np.random.default_rng(2026)
+    sf_lfp = 1000.0
+    t = np.arange(0, 30.0, 1.0 / sf_lfp)
+    env = 1.0 + 0.8 * np.sin(2.0 * np.pi * 0.5 * t)
+    sig_cos = env * np.cos(2.0 * np.pi * 8.0 * t)
+    sig_sin = env * np.sin(2.0 * np.pi * 8.0 * t)
+    base = sig_sin + 0.1 * rng.standard_normal(t.size)
+    bands = {"theta": (4.0, 12.0)}
+
+    # 1. Pure zero-lag collinearity returns exact 0.0 (not spurious ~0.36 float32 quantization correlation)
+    r_ident = pairwise_coupling_by_band(np.column_stack([base, base]).astype(np.float32), sf_lfp, ["c0", "c1"], bands)[0]
+    r_scaled = pairwise_coupling_by_band(np.column_stack([base, 1.7 * base]).astype(np.float32), sf_lfp, ["c0", "c1"], bands)[0]
+    assert r_ident["orth_amplitude_envelope_correlation"] == 0.0
+    assert r_ident["wpli_debiased"] == 0.0
+    assert r_scaled["orth_amplitude_envelope_correlation"] == 0.0
+    assert r_scaled["wpli_debiased"] == 0.0
+
+    # True 90-deg phase-lagged coupled signals stay strongly positive; flat dead channel stays NaN
+    r_lag = pairwise_coupling_by_band(
+        np.column_stack([sig_cos + 0.05 * rng.standard_normal(t.size), sig_sin + 0.05 * rng.standard_normal(t.size)]).astype(np.float32),
+        sf_lfp,
+        ["c0", "c1"],
+        bands,
+    )[0]
+    assert r_lag["orth_amplitude_envelope_correlation"] > 0.95
+    assert r_lag["wpli_debiased"] > 0.2
+
+    r_flat = pairwise_coupling_by_band(np.column_stack([base, np.zeros_like(base)]).astype(np.float32), sf_lfp, ["c0", "c1"], bands)[0]
+    assert np.isnan(r_flat["orth_amplitude_envelope_correlation"])
+    assert np.isnan(r_flat["wpli_debiased"])
+
+    # 2. Explicit `psd_method_used` tracks multitaper vs short-span Welch fallback
+    lfp_10s = rng.normal(0.0, 10.0, size=(10000, 1)).astype(np.float32)
+    dpss_cfg = {"dpss_window_sec": 6.0, "dpss_step_sec": 1.0, "dpss_nw": 3.0, "dpss_ktap": 5}
+    bp_short, ap_short, _, _ = compute_recording_lfp_products(
+        lfp_10s,
+        sf_lfp,
+        ["L1"],
+        recording_id="R1",
+        clean_spans_by_channel={"L1": [(0.0, 4.0)]},
+        common_clean_spans=[(0.0, 4.0)],
+        bands=bands,
+        psd_method="multitaper",
+        dpss_cfg=dpss_cfg,
+    )
+    assert bp_short["psd_method_used"].tolist() == ["welch_fallback_short_span"]
+    assert ap_short["psd_method_used"].tolist() == ["welch_fallback_short_span"]
+
+    bp_long, ap_long, _, _ = compute_recording_lfp_products(
+        lfp_10s,
+        sf_lfp,
+        ["L1"],
+        recording_id="R1",
+        clean_spans_by_channel={"L1": [(0.0, 8.0)]},
+        common_clean_spans=[(0.0, 8.0)],
+        bands=bands,
+        psd_method="multitaper",
+        dpss_cfg=dpss_cfg,
+    )
+    assert bp_long["psd_method_used"].tolist() == ["multitaper"]
+    assert ap_long["psd_method_used"].tolist() == ["multitaper"]
+
+    ep_df = pd.DataFrame(
+        [
+            {"recording_id": "R1", "epoch_id": "ep_short", "phase": "short", "start_s": 0.0, "stop_s": 4.0},
+            {"recording_id": "R1", "epoch_id": "ep_long", "phase": "long", "start_s": 0.0, "stop_s": 8.0},
+        ]
+    )
+    ep_bp = compute_epoch_lfp_band_power(
+        lfp_10s,
+        sf_lfp,
+        ["L1"],
+        recording_id="R1",
+        epochs_df=ep_df,
+        clean_spans_by_channel={"L1": [(0.0, 10.0)]},
+        bands=bands,
+        psd_method="multitaper",
+        dpss_cfg=dpss_cfg,
+    )
+    ep_methods = dict(zip(ep_bp["epoch_id"].astype(str), ep_bp["psd_method_used"].astype(str)))
+    assert ep_methods == {"ep_short": "welch_fallback_short_span", "ep_long": "multitaper"}
+
+    # 3. Bipolar constituent channel mask lookup (`LFP01-LFP02`, hyphenated `CA1-1-CA1-2`, and `spike_field_ppc`)
+    assert _resolve_lfp_mask_constituents("LFP01-LFP02", pd.DataFrame([{"channel_id": "LFP01"}])) == ["LFP01", "LFP02"]
+    assert _resolve_lfp_mask_constituents("CA1-1-CA1-2", pd.DataFrame([{"channel_id": "CA1-1"}])) == ["CA1-1", "CA1-2"]
+    assert _resolve_lfp_mask_constituents("CA1-1", pd.DataFrame([{"channel_id": "CA1-1"}])) == ["CA1-1"]
+
+    sf = 10000.0
+    dur_s = 16.0
+    n = int(dur_s * sf)
+    t_w = np.arange(n) / sf
+    wf_t = np.linspace(-0.4, 0.8, 13)
+    wf = (-140.0 * np.exp(-0.5 * (wf_t / 0.14) ** 2) + 42.0 * np.exp(-0.5 * ((wf_t - 0.32) / 0.18) ** 2)).astype(np.float32)
+
+    sig_clean = rng.normal(0.0, 5.0, size=(n, 2)).astype(np.float32)
+    sig_clean[:, 0] += (55.0 * np.cos(2.0 * np.pi * 8.0 * t_w)).astype(np.float32)
+    sig_clean[:, 1] += (-20.0 * np.cos(2.0 * np.pi * 8.0 * t_w)).astype(np.float32)
+    for st in np.arange(0.5, dur_s - 0.5, 0.2):
+        k = int(round(st * sf))
+        sig_clean[k : k + len(wf), 0] += wf
+        sig_clean[k : k + len(wf), 1] += wf
+
+    # Inject a 0.3 s contact-local artifact ONLY on WB01 at [7.0, 7.3] s (< 5% demotion threshold)
+    sig_masked = sig_clean.copy()
+    sig_masked[int(7.0 * sf) : int(7.3 * sf), 0] += 5000.0
+
+    cfg_bp = tmp_path / "bipolar_ppc.yaml"
+    cfg_bp.write_text("lfp:\n  rereference_mode: bipolar_adjacent\n  persist_decimated_trace: true\n", encoding="utf-8")
+    runner = CliRunner()
+    counts_by_tag: dict[str, tuple[int, int]] = {}
+    for tag, arr in (("clean", sig_clean), ("masked", sig_masked)):
+        raw_d = tmp_path / f"raw_bppc_{tag}"
+        raw_d.mkdir()
+        np.save(raw_d / "R1.npy", arr)
+        proj_d = tmp_path / f"proj_bppc_{tag}"
+        assert runner.invoke(app, ["init", "--raw-dir", str(raw_d), "--out", str(proj_d), "--fs", "10000"]).exit_code == 0
+        sh_p = proj_d / "experiment_sheet.xlsx"
+        sh = read_excel_workbook(sh_p)
+        sh["Recordings"]["group"] = ["Control"]
+        sh["Recordings"]["animal_id"] = ["M01"]
+        sh["Recordings"]["wb_input_reference"] = "hardware_native"
+        sh["Recordings"]["lfp_input_reference"] = "hardware_native"
+        hw = sh["Hardware"].set_index("key")
+        hw.loc["experimental_design", "value"] = "independent"
+        hw.loc["electrode_type", "value"] = "microwire"
+        hw.loc["sorting_mode", "value"] = "per_channel"
+        hw.loc["sorter_name", "value"] = "mock_threshold"
+        hw.loc["spike_reference", "value"] = "none"
+        sh["Hardware"] = hw.reset_index()
+        write_excel_workbook(sh_p, sh)
+        assert runner.invoke(app, ["precheck", str(proj_d), "--config", str(cfg_bp)]).exit_code == 0
+        assert runner.invoke(app, ["upstream", str(proj_d), "--config", str(cfg_bp)]).exit_code == 0
+        lay = RecordingLayout(proj_d / "derivatives", "R1", sorting_mode="per_channel", sorter="mock_threshold")
+        tpl = pd.read_csv(lay.review / "curation_overrides_template.csv", dtype=str, keep_default_na=False)
+        tpl["decision"] = np.where(tpl["auto_tier"] == "empty_cohort", "confirm_empty", "retain")
+        tpl["reviewer"] = "DrAudit"
+        tpl.to_csv(lay.review / "curation_overrides.csv", index=False)
+        assert runner.invoke(app, ["resume", str(proj_d), "--config", str(cfg_bp)]).exit_code == 0
+
+        bnd = load_canonical_bundle(proj_d / "derivatives", verify_hashes=True)
+        ppc_locked = bnd.spike_field_ppc("R1")
+        ppc_ondemand = bnd.compute_spike_field_ppc("R1")
+        assert ppc_locked is not None and not ppc_locked.empty
+        assert set(ppc_locked["channel_id"].astype(str)) == {"WB01-WB02"}
+        # Inspect WB02's unit (which has NO WBC mask of its own, so only WB01's LFP mask can reduce its clean spikes!)
+        u_wb02_l = ppc_locked.loc[ppc_locked["unit_key"].astype(str).str.contains("WB02") & (ppc_locked["band"] == "theta_4_8")]
+        u_wb02_o = ppc_ondemand.loc[ppc_ondemand["unit_key"].astype(str).str.contains("WB02") & (ppc_ondemand["band"] == "theta_4_8")]
+        assert not u_wb02_l.empty and not u_wb02_o.empty
+        counts_by_tag[tag] = (int(u_wb02_l["n_spikes_clean"].iloc[0]), int(u_wb02_o["n_spikes_clean"].iloc[0]))
+
+    assert counts_by_tag["masked"][0] < counts_by_tag["clean"][0], (
+        f"Frozen bipolar spike_field_ppc failed to exclude WB01 contact-local LFP mask: {counts_by_tag}"
+    )
+    assert counts_by_tag["masked"][1] < counts_by_tag["clean"][1], (
+        f"On-demand bipolar compute_spike_field_ppc failed to exclude WB01 contact-local LFP mask: {counts_by_tag}"
     )

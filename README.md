@@ -1,6 +1,6 @@
 # EphysFlow
 
-**Version 2.0.0** · MIT License · Companion AI Skill: [`EphysFlow-Agent`](../EphysFlow-Agent)
+**Version 2.0.0** · MIT License · Companion AI Skill: [`EphysFlow-Agent`](https://github.com/Gregliu9627/EphysFlow-Agent)
 
 面向在体电生理（Plexon `.plx`/`.pl2`、SpikeGLX `*.ap.bin`/`*.lf.bin`、Open Ephys、NWB `.nwb`、Intan `.rhd`/`.rhs`、Blackrock `.ns1`–`.ns6`、Neuralynx `.ncs`、SpikeGadgets `.rec`、EDF/BDF 及 `.npy`/`.bin`/`.dat`；支持单电极、微丝阵列、四极体 Tetrode、高密度 64–384 通道硅电极）的**可复现、强护栏科研分析核心包**（CLI 同时支持 `ephys` 与 `ephysflow`）。
 
@@ -11,7 +11,8 @@
 ## 一、快速上手
 
 ```bash
-pip install -e .
+pip install ephysflow
+# 或从源码开发安装: pip install -e .
 ephys doctor
 
 # 1. 扫描原始数据并生成 experiment_sheet.xlsx + project.yaml（支持 --file-glob 与 SpikeGLX ap/lf 自动配对）

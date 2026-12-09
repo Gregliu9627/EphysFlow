@@ -49,6 +49,26 @@ from ..provenance import (
 from ..review import require_current_review
 
 
+def _resolve_lfp_mask_constituents(ch: str, bad_df: pd.DataFrame | None) -> list[str]:
+    """Resolve unipolar constituent channel ID(s) for LFP mask queries (supporting bipolar 'A-B' and hyphenated IDs)."""
+    ch_s = str(ch).strip()
+    if not ch_s:
+        return []
+    known: set[str] = set()
+    if bad_df is not None and not bad_df.empty and "channel_id" in bad_df.columns:
+        known = {str(x).strip() for x in bad_df["channel_id"].dropna().tolist() if str(x).strip()}
+    if "-" not in ch_s or ch_s in known:
+        return [ch_s]
+    for idx, c in enumerate(ch_s):
+        if c == "-":
+            left = ch_s[:idx].strip()
+            right = ch_s[idx + 1 :].strip()
+            if left and right and (left in known or right in known):
+                return [left, right]
+    parts = [p.strip() for p in ch_s.split("-") if p.strip()]
+    return parts or [ch_s]
+
+
 def compute_precheck_source_bindings(
     rec_df: pd.DataFrame,
     *,
@@ -682,7 +702,7 @@ class CanonicalEphysBundle:
         causal_spans_by_ch: dict[str, list[tuple[float, float]]] = {}
         if not has_causal:
             for ch in ch_ids:
-                constituents = [p.strip() for p in ch.split("-")] if ("-" in ch and ch not in set(bad_df.get("channel_id", []))) else [ch]
+                constituents = _resolve_lfp_mask_constituents(ch, bad_df)
                 raw_masks = domain_masks_for_recording(
                     bad_df,
                     rid,
@@ -798,7 +818,12 @@ class CanonicalEphysBundle:
         clean_lfp_by_ch: dict[str, list[tuple[float, float]]] = {}
         for ch in ch_ids:
             m = domain_masks_for_recording(
-                bad_df, rid, domain=lfp_dom, channel_ids=[ch], pad_s=0.5, total_duration_s=t0_off + dur_s
+                bad_df,
+                rid,
+                domain=lfp_dom,
+                channel_ids=_resolve_lfp_mask_constituents(ch, bad_df),
+                pad_s=0.5,
+                total_duration_s=t0_off + dur_s,
             )
             clean_lfp_by_ch[ch] = subtract_intervals(t0_off, t0_off + dur_s, m)
 
@@ -1203,7 +1228,12 @@ def freeze_canonical_bundle(
                     lfp_tr_t0,
                     lfp_tr_t0 + lfp_tr_dur,
                     domain_masks_for_recording(
-                        bad_cur_df, rid, domain=lfp_dom_cur, channel_ids=[ch], pad_s=pad_s_cur, total_duration_s=lfp_tr_t0 + lfp_tr_dur
+                        bad_cur_df,
+                        rid,
+                        domain=lfp_dom_cur,
+                        channel_ids=_resolve_lfp_mask_constituents(ch, bad_cur_df),
+                        pad_s=pad_s_cur,
+                        total_duration_s=lfp_tr_t0 + lfp_tr_dur,
                     ),
                 )
                 for ch in lfp_tr_chs

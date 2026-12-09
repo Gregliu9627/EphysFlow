@@ -257,7 +257,7 @@ def multitaper_psd_clean_spans(
     return freqs, psd_sum / float(n_wins)
 
 
-def welch_psd_clean_spans(
+def _psd_clean_spans_with_method(
     sig1d: np.ndarray,
     sf: float,
     clean_spans: Sequence[tuple[float, float]],
@@ -268,9 +268,10 @@ def welch_psd_clean_spans(
     dpss_step_sec: float = 1.0,
     dpss_nw: float = 3.0,
     dpss_ktap: int = 5,
-) -> tuple[np.ndarray, np.ndarray]:
-    """Duration-weighted Welch or DPSS multitaper PSD strictly inside contiguous clean spans."""
-    if str(psd_method or "welch").strip().lower() == "multitaper":
+) -> tuple[np.ndarray, np.ndarray, str]:
+    """Duration-weighted Welch or DPSS multitaper PSD strictly inside contiguous clean spans, with estimator label."""
+    req = str(psd_method or "welch").strip().lower()
+    if req == "multitaper":
         f_mt, p_mt = multitaper_psd_clean_spans(
             sig1d,
             sf,
@@ -281,7 +282,7 @@ def welch_psd_clean_spans(
             ktap=dpss_ktap,
         )
         if f_mt.size:
-            return f_mt, p_mt
+            return f_mt, p_mt, "multitaper"
     nperseg = max(64, int(round(float(nperseg_sec) * sf)))
     n_samples = len(sig1d)
     freqs_ref: np.ndarray | None = None
@@ -304,8 +305,36 @@ def welch_psd_clean_spans(
             weighted_sum = weighted_sum + pxx * w
         total_weight += w
     if freqs_ref is None or weighted_sum is None or total_weight <= 0:
-        return np.empty(0, dtype=float), np.empty(0, dtype=float)
-    return freqs_ref, weighted_sum / total_weight
+        return np.empty(0, dtype=float), np.empty(0, dtype=float), "unestimable"
+    method_used = "welch_fallback_short_span" if req == "multitaper" else "welch"
+    return freqs_ref, weighted_sum / total_weight, method_used
+
+
+def welch_psd_clean_spans(
+    sig1d: np.ndarray,
+    sf: float,
+    clean_spans: Sequence[tuple[float, float]],
+    *,
+    nperseg_sec: float = 2.0,
+    psd_method: str = "welch",
+    dpss_window_sec: float = 6.0,
+    dpss_step_sec: float = 1.0,
+    dpss_nw: float = 3.0,
+    dpss_ktap: int = 5,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Duration-weighted Welch or DPSS multitaper PSD strictly inside contiguous clean spans."""
+    f, pxx, _ = _psd_clean_spans_with_method(
+        sig1d,
+        sf,
+        clean_spans,
+        nperseg_sec=nperseg_sec,
+        psd_method=psd_method,
+        dpss_window_sec=dpss_window_sec,
+        dpss_step_sec=dpss_step_sec,
+        dpss_nw=dpss_nw,
+        dpss_ktap=dpss_ktap,
+    )
+    return f, pxx
 
 
 def integrate_psd_interval(
@@ -778,6 +807,7 @@ def pairwise_coupling_by_band(
     n_pairs = int(ii_arr.size)
 
     # 3. Compute coherence, |Im(coherency)|, and debiased WPLI per band in vectorized blocks
+    eps32 = float(np.finfo(np.float32).eps)
     coh_by_band: dict[str, np.ndarray] = {}
     icoh_by_band: dict[str, np.ndarray] = {}
     wpli_by_band: dict[str, np.ndarray] = {}
@@ -805,15 +835,22 @@ def pairwise_coupling_by_band(
             cohy = pxy / denom
             coh_v[p0:p1] = np.nanmean(np.abs(cohy) ** 2, axis=0)
             icoh_v[p0:p1] = np.nanmean(np.abs(np.imag(cohy)), axis=0)
-            # Vinck et al. (2011) debiased WPLI across STFT segments
+            # Vinck et al. (2011) debiased WPLI across STFT segments with relative float32 collinearity floor
             im_seg = np.imag(cxy_seg).astype(np.float64, copy=False)
+            sum_mag = np.sum(np.abs(cxy_seg).astype(np.float64, copy=False), axis=1)
             sum_im = np.sum(im_seg, axis=1)
             sum_abs = np.sum(np.abs(im_seg), axis=1)
             sum_sq = np.sum(im_seg ** 2, axis=1)
             w_num = (sum_im ** 2) - sum_sq
             w_den = (sum_abs ** 2) - sum_sq
+            valid_pow = sum_mag > 1e-15
+            rel_w_floor = np.maximum(1e-30, (64.0 * eps32 * sum_mag) ** 2)
             with np.errstate(divide="ignore", invalid="ignore"):
-                wpli_f = np.where(w_den > 1e-30, w_num / w_den, np.nan)
+                wpli_f = np.where(
+                    ~valid_pow,
+                    np.nan,
+                    np.where(w_den > rel_w_floor, w_num / np.where(w_den > rel_w_floor, w_den, 1.0), 0.0),
+                )
             has_fin_w = np.any(np.isfinite(wpli_f), axis=0)
             with warnings.catch_warnings():
                 warnings.simplefilter("ignore", RuntimeWarning)
@@ -870,10 +907,29 @@ def pairwise_coupling_by_band(
             xj_c = x_orth_j - np.mean(x_orth_j, axis=0, keepdims=True)
             yi_sd = np.sqrt(np.mean(yi_c ** 2, axis=0))
             xj_sd = np.sqrt(np.mean(xj_c ** 2, axis=0))
+            valid_env = (E_ds_sd[bi] > 1e-12) & (E_ds_sd[bj] > 1e-12)
+            rel_floor_y = np.maximum(1e-12, 64.0 * eps32 * E_ds_sd[bj])
+            rel_floor_x = np.maximum(1e-12, 64.0 * eps32 * E_ds_sd[bi])
             with np.errstate(divide="ignore", invalid="ignore"):
-                c1 = np.where((E_ds_sd[bi] > 1e-12) & (yi_sd > 1e-12), np.mean(E_ds_c[:, bi] * yi_c, axis=0) / (E_ds_sd[bi] * yi_sd), np.nan)
-                c2 = np.where((E_ds_sd[bj] > 1e-12) & (xj_sd > 1e-12), np.mean(E_ds_c[:, bj] * xj_c, axis=0) / (E_ds_sd[bj] * xj_sd), np.nan)
-            oaec_v[p0:p1] = np.clip(0.5 * (c1.astype(np.float64) + c2.astype(np.float64)), -1.0, 1.0)
+                c1 = np.where(
+                    ~valid_env,
+                    np.nan,
+                    np.where(
+                        yi_sd > rel_floor_y,
+                        np.mean(E_ds_c[:, bi] * yi_c, axis=0) / np.where(yi_sd > rel_floor_y, E_ds_sd[bi] * yi_sd, 1.0),
+                        0.0,
+                    ),
+                )
+                c2 = np.where(
+                    ~valid_env,
+                    np.nan,
+                    np.where(
+                        xj_sd > rel_floor_x,
+                        np.mean(E_ds_c[:, bj] * xj_c, axis=0) / np.where(xj_sd > rel_floor_x, E_ds_sd[bj] * xj_sd, 1.0),
+                        0.0,
+                    ),
+                )
+            oaec_v[p0:p1] = np.where(valid_env, np.clip(0.5 * (c1.astype(np.float64) + c2.astype(np.float64)), -1.0, 1.0), np.nan)
         ppc_by_band[band] = ppc_v
         oaec_by_band[band] = oaec_v
 
@@ -2220,7 +2276,7 @@ def compute_recording_lfp_products(
     bp_rows: list[dict[str, Any]] = []
     ap_rows: list[dict[str, Any]] = []
     for ci, ch in enumerate(ch_list):
-        f, pxx = welch_psd_clean_spans(
+        f, pxx, psd_used = _psd_clean_spans_with_method(
             lfp_2d[:, ci],
             sf,
             clean_spans_by_channel.get(ch, []),
@@ -2233,9 +2289,9 @@ def compute_recording_lfp_products(
         )
         if f.size:
             for br in integrate_band_power(f, pxx, bands):
-                bp_rows.append({"recording_id": str(recording_id), "channel_id": ch, **br})
+                bp_rows.append({"recording_id": str(recording_id), "channel_id": ch, **br, "psd_method_used": psd_used})
             ap = fit_aperiodic_1f(f, pxx, exclude_freqs_hz=notched_freqs_hz)
-            ap_rows.append({"recording_id": str(recording_id), "channel_id": ch, **ap})
+            ap_rows.append({"recording_id": str(recording_id), "channel_id": ch, **ap, "psd_method_used": psd_used})
 
     # Vectorized multi-span pairwise LFP coupling across ALL valid jointly-clean spans per pair
     # (never discarding 90% of recording for only the single longest span, and O(C) FFTs instead of O(C^2)!).
@@ -2436,6 +2492,7 @@ def compute_epoch_lfp_band_power(
         "band_lo_hz", "band_hi_hz", "nyquist_hz", "band_fully_covered",
         "total_range_fully_covered", "band_power", "band_power_fraction",
         "covered_band_power_fraction", "total_power_1_100", "valid_duration_s",
+        "psd_method_used",
     ]
     if epochs_df is None or epochs_df.empty or lfp_2d.size == 0 or not channel_ids:
         return pd.DataFrame(columns=cols)
@@ -2459,7 +2516,7 @@ def compute_epoch_lfp_band_power(
             val_dur = total_interval_duration(ep_spans)
             if val_dur < float(nperseg_sec):
                 continue
-            f, pxx = welch_psd_clean_spans(
+            f, pxx, psd_used = _psd_clean_spans_with_method(
                 lfp_2d[:, ci],
                 sf,
                 ep_spans,
@@ -2480,6 +2537,7 @@ def compute_epoch_lfp_band_power(
                             "channel_id": ch,
                             **br,
                             "valid_duration_s": float(val_dur),
+                            "psd_method_used": psd_used,
                         }
                     )
     return pd.DataFrame(rows, columns=cols) if rows else pd.DataFrame(columns=cols)
