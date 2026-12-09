@@ -234,7 +234,7 @@ def read_excel_workbook(path: Path) -> dict[str, pd.DataFrame]:
                             df.iat[r_idx, c_idx] = f"{_EXCEL_DATETIME_TAG}{v_raw!r}"
         finally:
             wb.close()
-        return {k: v.replace("", pd.NA).dropna(how="all").reset_index(drop=True) for k, v in raw.items()}
+        return {k: v.astype(object).replace("", pd.NA).dropna(how="all").reset_index(drop=True) for k, v in raw.items()}
     except ImportError:
         pass
 
@@ -305,7 +305,7 @@ def read_excel_workbook(path: Path) -> dict[str, pd.DataFrame]:
                 vals = [rd.get(i) if rd.get(i, "") != "" else pd.NA for i in range(max_c + 1)]
                 if any(pd.notna(v) for v in vals):
                     recs.append(vals)
-            out[sname] = pd.DataFrame(recs, columns=headers)
+            out[sname] = pd.DataFrame(recs, columns=headers, dtype=object)
     return out
 
 
@@ -698,6 +698,8 @@ def compile_experiment_sheet(sheet_path: str | Path, metadata_dir: str | Path) -
                     if inferred_dur is not None and np.isfinite(inferred_dur) and inferred_dur > 0.0:
                         dur_by_rec[rid_s] = inferred_dur
                         if "duration_s" in rec_df.columns:
+                            if rec_df["duration_s"].dtype != object and not pd.api.types.is_float_dtype(rec_df["duration_s"]):
+                                rec_df["duration_s"] = rec_df["duration_s"].astype(object)
                             rec_df.at[idx_r, "duration_s"] = round(inferred_dur, 4)
 
     if not ev_df.empty and "event_time_s" in ev_df.columns:

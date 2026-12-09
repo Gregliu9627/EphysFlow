@@ -866,3 +866,63 @@ def test_v2_first_release_polish_collinearity_multitaper_fallback_and_bipolar_pp
     assert counts_by_tag["masked"][1] < counts_by_tag["clean"][1], (
         f"On-demand bipolar compute_spike_field_ppc failed to exclude WB01 contact-local LFP mask: {counts_by_tag}"
     )
+
+
+def test_pandas3_string_dtype_and_si0106_private_t_start_compat(tmp_path: Path) -> None:
+    """Verify compatibility with pandas >= 3.0 StringDtype workbooks and SpikeInterface >= 0.106 segment internals."""
+    from types import SimpleNamespace
+
+    from ephysflow.io import get_recording_start_time_s
+
+    # 1. SpikeInterface 0.106+ stores segment start time / time vector on `segments[0]._t_start` / `_time_vector`
+    dummy_tstart = SimpleNamespace(segments=[SimpleNamespace(_t_start=10.0, _time_vector=None)])
+    assert np.isclose(get_recording_start_time_s(dummy_tstart), 10.0)
+    dummy_tvec = SimpleNamespace(segments=[SimpleNamespace(_t_start=None, _time_vector=np.array([12.5, 12.6]))])
+    assert np.isclose(get_recording_start_time_s(dummy_tvec), 12.5)
+    dummy_pub = SimpleNamespace(get_start_time=lambda segment_index=0: 7.25)
+    assert np.isclose(get_recording_start_time_s(dummy_pub), 7.25)
+
+    # 2. `read_excel_workbook` returns object-typed columns & `compile_experiment_sheet` mutates inferred duration_s cleanly
+    bin_p = tmp_path / "compat_hdrless.bin"
+    bin_p.write_bytes(np.zeros((100000, 2), dtype=np.int16).tobytes())
+    xlsx_p = tmp_path / "compat_sheet.xlsx"
+    write_excel_workbook(
+        xlsx_p,
+        {
+            "Recordings": pd.DataFrame(
+                [
+                    {
+                        "recording_id": "B1",
+                        "file_path": str(bin_p),
+                        "file_format": "binary",
+                        "sampling_rate_hz": 10000,
+                        "dtype": "int16",
+                        "num_channels": 2,
+                        "duration_s": np.nan,
+                        "group": "Ctrl",
+                        "animal_id": "M1",
+                        "wb_input_reference": "hardware_native",
+                        "lfp_input_reference": "hardware_native",
+                    }
+                ]
+            ),
+            "Hardware": pd.DataFrame(
+                [
+                    {"key": "experimental_design", "value": "independent"},
+                    {"key": "electrode_type", "value": "microwire"},
+                    {"key": "sorting_mode", "value": "per_channel"},
+                    {"key": "sorter_name", "value": "mock_threshold"},
+                    {"key": "spike_reference", "value": "none"},
+                ]
+            ),
+            "Epochs": pd.DataFrame(
+                [{"recording_id": "B1", "epoch_id": "ep1", "phase": "base", "start_time": "0", "stop_time": "END"}]
+            ),
+        },
+    )
+    loaded = read_excel_workbook(xlsx_p)
+    assert loaded["Recordings"]["duration_s"].dtype == object
+    meta_out = tmp_path / "meta_out"
+    compile_experiment_sheet(xlsx_p, meta_out)
+    ep_out = pd.read_csv(meta_out / "epochs.csv")
+    assert np.isclose(float(ep_out.loc[0, "stop_s"]), 10.0)

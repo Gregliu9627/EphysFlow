@@ -222,9 +222,11 @@ def _validate_recording_timeline(rec: Any, path: Path, fmt: str) -> None:
     # 2. Explicit sample time-vector discontinuity & cumulative mid-recording drift guard (chunked for low RAM!)
     if hasattr(rec, "has_time_vector") and rec.has_time_vector(segment_index=0):
         raw_tv = None
-        segs = getattr(rec, "_recording_segments", None)
+        segs = getattr(rec, "segments", None) or getattr(rec, "_recording_segments", None)
         if segs and len(segs) > 0:
             raw_tv = getattr(segs[0], "time_vector", None)
+            if raw_tv is None:
+                raw_tv = getattr(segs[0], "_time_vector", None)
         times_src = raw_tv if (raw_tv is not None and hasattr(raw_tv, "__len__") and hasattr(raw_tv, "__getitem__")) else rec.get_times(segment_index=0)
         n_tv = len(times_src)
         if n_tv >= 2:
@@ -564,16 +566,20 @@ def get_recording_start_time_s(rec: Any) -> float:
                                     if np.isfinite(v0):
                                         return v0
 
-    # 2. Explicit SpikeInterface segment time_vector[0] or t_start
-    segs = getattr(rec, "_recording_segments", None)
+    # 2. Explicit SpikeInterface segment time_vector[0] or t_start (supports SI 0.101-0.106+)
+    segs = getattr(rec, "segments", None) or getattr(rec, "_recording_segments", None)
     if segs:
         seg0 = segs[0]
         tv = getattr(seg0, "time_vector", None)
+        if tv is None:
+            tv = getattr(seg0, "_time_vector", None)
         if tv is not None and len(tv) > 0:
             val = float(tv[0])
             if np.isfinite(val):
                 return val
         ts_val = getattr(seg0, "t_start", None)
+        if ts_val is None:
+            ts_val = getattr(seg0, "_t_start", None)
         if ts_val is not None and np.isfinite(float(ts_val)):
             return float(ts_val)
 
@@ -604,6 +610,13 @@ def get_recording_start_time_s(rec: Any) -> float:
                     return v0
             except Exception:
                 pass
+    if hasattr(rec, "get_start_time"):
+        try:
+            v_pub = float(rec.get_start_time(segment_index=0))
+            if np.isfinite(v_pub):
+                return v_pub
+        except Exception:
+            pass
     return 0.0
 
 
