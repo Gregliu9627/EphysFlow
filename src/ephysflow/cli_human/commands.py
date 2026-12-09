@@ -1,0 +1,1303 @@
+"""Streamlined stateful project-level CLI commands (`ephys <cmd>`).
+
+Mirrors AxonFlow's human/agent ergonomics for in-vivo electrophysiology:
+  ephys doctor    -> Check Python, CUDA GPU, sorters, PL2/wine, and free disk
+  ephys init      -> Scan raw recordings and generate experiment_sheet.xlsx + project.yaml
+  ephys precheck  -> Validate sheet + hardware contract, run chunked QC + drift + LFP, render qc_report.html
+  ephys upstream  -> Run masked sorting + waveform extraction + export unit_review.html (pauses for human review)
+  ephys status    -> Inspect per-recording progress, drift/line-noise badges, review & bundle lock state
+  ephys resume    -> Validate human curation CSV(s), extract curated spikes, freeze bundle_lock.json
+  ephys analyze   -> Run standard downstream recipes in seconds strictly from bundle_lock.json
+  ephys report    -> Render summary_report.html and auto-populated methods_draft.md
+  ephys clean     -> Dry-run-first removal of prepared_wbc caches ONLY after bundle_lock.json is verified
+"""
+
+from __future__ import annotations
+
+from datetime import datetime, timezone
+import importlib.util
+import json
+from pathlib import Path
+import shutil
+import sys
+import tempfile
+from typing import Annotated, Any
+
+import numpy as np
+import pandas as pd
+import typer
+import yaml
+
+from .. import __version__
+from ..config import bundled_config_path, load_config, resolve_config_path
+from ..contracts import read_table, write_table_pair
+from ..core.bundle import (
+    bundle_lock_path,
+    compute_precheck_source_bindings,
+    freeze_canonical_bundle,
+    load_canonical_bundle,
+    verify_bundle_lock_status,
+)
+from ..drift_audit import audit_recording_drift, save_drift_audit
+from ..intervals import domain_masks_for_recording, intersect_intervals, subtract_intervals
+from ..io import get_recording_start_time_s, get_traces_in_uV, open_stream_recording
+from ..lfp import (
+    LFP_BAND_ALGORITHM_VERSION,
+    LFP_BAND_INTEGRATION_ALGORITHM,
+    apply_lfp_rereference,
+    apply_per_channel_notch,
+    compute_causal_event_pre_onset_phases_from_recording,
+    compute_epoch_lfp_band_power,
+    compute_recording_lfp_products,
+    extract_antialiased_lfp,
+    extract_causal_decimated_lfp,
+    window_lzc_pac_states,
+)
+from ..provenance import (
+    canonical_json_sha256,
+    full_sha256,
+    read_run_manifest,
+    stale_manifest_inputs,
+    write_run_manifest,
+)
+from ..paths import (
+    AUTOMATIC_METRICS_NAME,
+    CURATED_METRICS_NAME,
+    EFFECTIVE_CHANNEL_QC_NAME,
+    ProjectPaths,
+    RecordingLayout,
+    list_recording_ids,
+)
+from ..qc import audit_line_noise, compute_channel_qc, save_qc_outputs, scan_artifacts_closed_loop
+from ..recipes import AVAILABLE_RECIPES, run_standard_recipe
+from ..review import (
+    apply_manual_review,
+    commit_manual_review,
+    export_unit_review,
+    generate_cohort_review_html,
+    prepare_manual_review,
+)
+from ..sorting import sort_recording
+from .excel_sheet import compile_experiment_sheet, init_ephys_project
+from .reports import generate_qc_report_html, generate_summary_and_methods
+
+PROJECT_PANEL = "Project Workflow Commands"
+
+
+def _resolve_project_member(raw: Any, project_dir: Path, default_name: str) -> Path:
+    """Resolve a `project.yaml` path entry strictly against the project directory being operated on.
+
+    - Missing / blank entry          -> `<project_dir>/<default_name>`.
+    - Relative entry (new format)    -> `<project_dir>/<entry>`.
+    - Absolute entry inside project  -> kept as-is.
+    - Absolute entry that is the DEFAULT layout of ANOTHER project (legacy absolute
+      `project.yaml` copied from project A into project B) -> remapped into `project_dir`,
+      so `ephys precheck B` / `ephys resume B` can never read or write project A.
+    - Any other absolute entry (deliberate external location, e.g. a scratch disk) -> kept.
+    """
+    default_abs = (project_dir / default_name).resolve()
+    if raw is None or not str(raw).strip():
+        return default_abs
+    cand = Path(str(raw).strip()).expanduser()
+    if not cand.is_absolute():
+        return (project_dir / cand).resolve()
+    cand = cand.resolve()
+    try:
+        cand.relative_to(project_dir)
+        return cand
+    except ValueError:
+        pass
+    other_root = cand.parent
+    is_foreign_default_layout = cand.name == default_name and (
+        (other_root / "project.yaml").is_file() or not other_root.exists()
+    )
+    return default_abs if is_foreign_default_layout else cand
+
+
+def _resolve_context(
+    project: Path,
+    *,
+    config_override: Path | None = None,
+    require_config: bool = False,
+) -> dict[str, Any]:
+    target = Path(project).expanduser().resolve()
+    paths = ProjectPaths(target)
+    if paths.project_yaml.is_file():
+        meta = yaml.safe_load(paths.project_yaml.read_text(encoding="utf-8")) or {}
+        deriv = _resolve_project_member(meta.get("derivatives_dir"), target, "derivatives")
+        sheet = _resolve_project_member(meta.get("sheet_path"), target, "experiment_sheet.xlsx")
+        if config_override is not None:
+            cfg_p: Path | None = resolve_config_path(config_override)
+        elif require_config:
+            cfg_p = resolve_config_path(meta.get("config_path"), base_dir=target)
+        else:
+            try:
+                cfg_p = resolve_config_path(meta.get("config_path"), base_dir=target)
+            except FileNotFoundError:
+                cfg_p = None
+    else:
+        deriv = target
+        sheet = target / "experiment_sheet.xlsx"
+        cfg_p = (
+            resolve_config_path(config_override)
+            if config_override is not None
+            else bundled_config_path("default.yaml")
+        )
+    hw_path = deriv / "metadata" / "hardware_topology.json"
+    hw_cfg = json.loads(hw_path.read_text(encoding="utf-8")) if hw_path.is_file() else {}
+    return {
+        "project_dir": target,
+        "derivatives_dir": deriv,
+        "sheet_path": sheet,
+        "config_path": cfg_p,
+        "hardware": hw_cfg,
+    }
+
+
+def _update_state(project_dir: Path, **updates: Any) -> None:
+    st_file = Path(project_dir) / "project_state.json"
+    cur = json.loads(st_file.read_text(encoding="utf-8")) if st_file.is_file() else {}
+    cur.update(updates)
+    cur["updated_at"] = datetime.now(timezone.utc).isoformat()
+    st_file.write_text(json.dumps(cur, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+
+
+def _clean_opt_str(val: Any) -> str | None:
+    if val is None or (isinstance(val, float) and np.isnan(val)) or pd.isna(val):
+        return None
+    s = str(val).strip()
+    return s if s else None
+
+
+def _clean_stream_id(val: Any) -> str | None:
+    """Normalize stream_id without turning integer IDs (0, 1) into float strings ('0.0', '1.0')."""
+    if val is None or (isinstance(val, float) and np.isnan(val)) or pd.isna(val):
+        return None
+    if isinstance(val, (int, np.integer)):
+        return str(int(val))
+    if isinstance(val, (float, np.floating)):
+        if float(val).is_integer():
+            return str(int(val))
+        return str(val).strip() or None
+    s = str(val).strip()
+    if not s:
+        return None
+    # Guard against legacy CSV float-coerced integer stream IDs (e.g. "0.0" -> "0")
+    if s.endswith(".0") and s[:-2].lstrip("-").isdigit():
+        return s[:-2]
+    return s
+
+
+def _remove_table_pair(directory: Path, stem: str) -> None:
+    for ext in (".parquet", ".csv"):
+        p = directory / f"{stem}{ext}"
+        if p.exists():
+            p.unlink()
+
+
+def _parse_notch_mode(raw: Any) -> str:
+    """Normalize `lfp.notch_mode` handling YAML 1.1 booleans (`on` -> True, `off` -> False) and `'auto'`."""
+    if isinstance(raw, bool):
+        return "on" if raw else "off"
+    if raw is None:
+        return "off"
+    s = str(raw).strip().lower()
+    if s in {"on", "true", "yes", "1"}:
+        return "on"
+    if s == "auto":
+        return "auto"
+    if s in {"off", "false", "no", "0", ""}:
+        return "off"
+    raise ValueError(f"Invalid lfp.notch_mode={raw!r}; expected 'off', 'on', or 'auto'.")
+
+
+def _open_row_stream(row: dict[str, Any], domain: str = "WBC", *, base_dir: Path | None = None) -> Any:
+    """FIX (P1): Forward stream_id, stream_name, and gain_to_uV (supports multi-stream Plexon/Intan).
+
+    When `domain == "LFP"` points to an independent LFP file (`lfp_file_path` distinct from WBC
+    `file_path`/`wbc_file_path`), NEVER silently inherit WBC `sampling_rate_hz`, `file_format`,
+    `dtype`, `num_channels`, `channel_ids`, or `gain_to_uV`: headerless formats (`.npy`, `.bin`,
+    `.dat`, `.raw`) MUST declare explicit `lfp_sampling_rate_hz` or fail closed in `precheck`.
+    """
+    dom = domain.upper()
+    rid = str(row.get("recording_id", "")).strip()
+    pref = "wbc" if dom == "WBC" else "lfp"
+
+    def _res_path(raw_s: str | None) -> str | None:
+        if not raw_s:
+            return None
+        p = Path(raw_s).expanduser()
+        if not p.is_absolute() and base_dir is not None:
+            return str((Path(base_dir).expanduser().resolve() / p).resolve())
+        return str(p.resolve())
+
+    wbc_fpath = _res_path(_clean_opt_str(row.get("wbc_file_path")) or _clean_opt_str(row.get("file_path")))
+    lfp_fpath = _res_path(_clean_opt_str(row.get("lfp_file_path")))
+    has_distinct_lfp_file = False
+    if dom == "LFP" and lfp_fpath:
+        if not wbc_fpath:
+            has_distinct_lfp_file = True
+        else:
+            has_distinct_lfp_file = Path(lfp_fpath) != Path(wbc_fpath)
+    fpath = lfp_fpath if (dom == "LFP" and lfp_fpath) else wbc_fpath
+    if not fpath:
+        raise FileNotFoundError(f"Recording {rid!r} lacks {domain} file_path")
+
+    has_separate_lfp_stream = dom == "LFP" and (
+        has_distinct_lfp_file
+        or _clean_stream_id(row.get("lfp_stream_id")) is not None
+        or _clean_opt_str(row.get("lfp_stream_name")) is not None
+    )
+
+    if has_distinct_lfp_file:
+        fs = _clean_opt_str(row.get("lfp_sampling_rate_hz"))
+        fmt = _clean_opt_str(row.get("lfp_file_format"))
+        dt = _clean_opt_str(row.get("lfp_dtype"))
+        nch = _clean_opt_str(row.get("lfp_num_channels")) or _clean_opt_str(row.get("lfp_n_channels"))
+        cids = _clean_opt_str(row.get("lfp_channel_ids"))
+        sid = _clean_stream_id(row.get("lfp_stream_id"))
+        sname = _clean_opt_str(row.get("lfp_stream_name"))
+        gain = _clean_opt_str(row.get("lfp_gain_to_uV"))
+        ext_low = Path(fpath).suffix.lower()
+        fmt_low = (fmt or "").lower()
+        is_headerless = ext_low in {".npy", ".bin", ".dat", ".raw"} or fmt_low in {"npy", "binary"}
+        if is_headerless and fs is None:
+            raise ValueError(
+                f"Recording {rid!r} specifies an independent headerless LFP file ({fpath}) without "
+                "'lfp_sampling_rate_hz'. Fill 'lfp_sampling_rate_hz' in the Recordings sheet before "
+                "running `ephys precheck` (refusing to inherit WBC sampling_rate_hz)."
+            )
+    elif has_separate_lfp_stream:
+        fs = _clean_opt_str(row.get("lfp_sampling_rate_hz"))
+        fmt = _clean_opt_str(row.get("lfp_file_format")) or _clean_opt_str(row.get("file_format"))
+        dt = _clean_opt_str(row.get("lfp_dtype"))
+        nch = _clean_opt_str(row.get("lfp_num_channels")) or _clean_opt_str(row.get("lfp_n_channels"))
+        cids = _clean_opt_str(row.get("lfp_channel_ids"))
+        sid = _clean_stream_id(row.get("lfp_stream_id"))
+        sname = _clean_opt_str(row.get("lfp_stream_name"))
+        gain = _clean_opt_str(row.get("lfp_gain_to_uV"))
+    else:
+        fs = _clean_opt_str(row.get(f"{pref}_sampling_rate_hz")) or _clean_opt_str(row.get("sampling_rate_hz"))
+        fmt = _clean_opt_str(row.get(f"{pref}_file_format")) or _clean_opt_str(row.get("file_format"))
+        dt = _clean_opt_str(row.get(f"{pref}_dtype")) or _clean_opt_str(row.get("dtype"))
+        nch = (
+            _clean_opt_str(row.get(f"{pref}_num_channels"))
+            or _clean_opt_str(row.get(f"{pref}_n_channels"))
+            or _clean_opt_str(row.get("num_channels"))
+            or _clean_opt_str(row.get("n_channels"))
+        )
+        cids = _clean_opt_str(row.get(f"{pref}_channel_ids")) or _clean_opt_str(row.get("channel_ids"))
+        sid = _clean_stream_id(row.get(f"{pref}_stream_id")) or _clean_stream_id(row.get("stream_id"))
+        sname = _clean_opt_str(row.get(f"{pref}_stream_name")) or _clean_opt_str(row.get("stream_name"))
+        gain = _clean_opt_str(row.get(f"{pref}_gain_to_uV")) or _clean_opt_str(row.get("gain_to_uV"))
+    return open_stream_recording(
+        fpath,
+        stream_domain=domain,
+        file_format=fmt,
+        sampling_rate_hz=float(fs) if fs is not None else None,
+        dtype=dt,
+        num_channels=int(float(nch)) if nch is not None else None,
+        channel_ids=cids,
+        stream_id=sid,
+        stream_name=sname,
+        gain_to_uV=float(gain) if gain is not None else None,
+    )
+
+
+def collect_doctor_report(target_dir: Path | None = None) -> dict[str, Any]:
+    pkgs = {}
+    for name in ("numpy", "scipy", "pandas", "pyarrow", "matplotlib", "sklearn", "spikeinterface", "neo", "mountainsort5", "kilosort", "openpyxl"):
+        pkgs[name] = importlib.util.find_spec(name) is not None
+    cuda = False
+    gpu_name = None
+    if importlib.util.find_spec("torch") is not None:
+        try:
+            import torch
+
+            cuda = bool(torch.cuda.is_available())
+            gpu_name = str(torch.cuda.get_device_name(0)) if cuda else None
+        except Exception:
+            pass
+    probe = Path(target_dir).expanduser().resolve() if target_dir else Path.cwd()
+    anchor = probe if probe.exists() else probe.parent
+    usage = shutil.disk_usage(anchor)
+    sorters = {
+        "mountainsort5": bool(pkgs.get("mountainsort5", False)),
+        "kilosort4": bool(pkgs.get("kilosort", False)),
+        "mock_threshold": True,
+    }
+    return {
+        "pipeline_version": __version__,
+        "python": sys.executable,
+        "packages": pkgs,
+        "sorters": sorters,
+        "cuda_available": cuda,
+        "cuda_device": gpu_name,
+        "free_disk_gib": round(usage.free / (1024.0**3), 2),
+        "core_ready": all(pkgs[k] for k in ("numpy", "scipy", "pandas", "pyarrow", "sklearn", "spikeinterface")),
+    }
+
+
+def register_project_commands(app: typer.Typer) -> None:
+    @app.command("doctor", rich_help_panel=PROJECT_PANEL)
+    def doctor_cmd(
+        project_dir: Annotated[Path | None, typer.Option("--dir", "-d")] = None,
+        as_json: Annotated[bool, typer.Option("--json")] = False,
+    ) -> None:
+        """Check Python environment, SpikeInterface, sorters, GPU/CUDA, and free disk space."""
+        rep = collect_doctor_report(project_dir)
+        if as_json:
+            typer.echo(json.dumps(rep, indent=2))
+            return
+        typer.echo(f"EphysFlow v{rep['pipeline_version']} ({rep['python']})")
+        typer.echo(f"  Core Ready      : {'YES' if rep['core_ready'] else 'NO'}")
+        srt = rep.get("sorters") or {}
+        typer.echo(
+            f"  Sorters         : mountainsort5={'YES' if srt.get('mountainsort5') else 'NO (default sorter missing!)'}, "
+            f"kilosort4={'YES' if srt.get('kilosort4') else 'NO (optional)'}, mock_threshold=YES"
+        )
+        typer.echo(f"  CUDA GPU        : {rep['cuda_available']}" + (f" ({rep['cuda_device']})" if rep["cuda_device"] else ""))
+        typer.echo(f"  Free Disk Space : {rep['free_disk_gib']} GiB")
+
+    @app.command("init", rich_help_panel=PROJECT_PANEL)
+    def init_cmd(
+        raw_dir: Annotated[Path, typer.Option("--raw-dir", help="Folder (or single file) of raw recordings.")],
+        out: Annotated[Path, typer.Option("--out", "-o", help="New project directory to initialize.")],
+        template: Annotated[str, typer.Option("--template", "-t")] = "evoked-psth",
+        file_glob: Annotated[str | None, typer.Option("--file-glob", help="Comma-separated filename patterns to scan.")] = None,
+        sampling_rate_hz: Annotated[float | None, typer.Option("--fs", help="Sampling rate for headerless .npy/.bin inputs.")] = None,
+        overwrite: Annotated[bool, typer.Option("--overwrite")] = False,
+    ) -> None:
+        """Scan raw recordings and generate pre-filled `experiment_sheet.xlsx` + `project.yaml`."""
+        init_kwargs: dict[str, Any] = {
+            "template": template,
+            "sampling_rate_hz": sampling_rate_hz,
+            "overwrite": overwrite,
+        }
+        if file_glob is not None and str(file_glob).strip():
+            init_kwargs["file_glob"] = str(file_glob).strip()
+        meta = init_ephys_project(raw_dir, out, **init_kwargs)
+        _update_state(Path(meta["project_dir"]), phase="initialized", n_recordings=meta["n_recordings_discovered"])
+        typer.echo(f"Initialized EphysFlow project at {meta['project_dir']}")
+        typer.echo(f"  Recordings discovered : {meta['n_recordings_discovered']}")
+        typer.echo(f"  1) Fill Hardware (electrode_type, sorting_mode, design) & Recordings in: {meta['sheet_path']}")
+        typer.echo(f"  2) Run pre-sorting QC : ephys precheck {meta['project_dir']}")
+
+    @app.command("precheck", rich_help_panel=PROJECT_PANEL)
+    def precheck_cmd(
+        project: Annotated[Path, typer.Argument(help="Project folder containing project.yaml.")],
+        config: Annotated[Path | None, typer.Option("--config", "-c")] = None,
+    ) -> None:
+        """Compile `experiment_sheet.xlsx`, enforce hardware/design gates, run chunked QC + drift + LFP, render `qc_report.html`."""
+        ctx = _resolve_context(project, config_override=config, require_config=True)
+        deriv: Path = ctx["derivatives_dir"]
+        # Immediately invalidate precheck completion seal so any aborted/failed precheck
+        # CANNOT be combined with old LFP/phases by a subsequent `ephys resume`!
+        precheck_manifest_p = deriv / "qc_precheck_manifest.json"
+        if precheck_manifest_p.exists():
+            precheck_manifest_p.unlink()
+
+        cfg = load_config(ctx["config_path"])
+        # Validate critical config subtrees upfront before modifying metadata on disk
+        if not isinstance(cfg.get("qc"), dict) or not isinstance(cfg.get("lfp"), dict) or not isinstance(cfg["lfp"].get("bands"), dict):
+            raise ValueError("Invalid configuration: expected dict sections 'qc', 'lfp', and 'lfp.bands'.")
+
+        meta_dir = deriv / "metadata"
+        staging_dir = deriv / ".metadata_staging"
+        if staging_dir.exists():
+            shutil.rmtree(staging_dir)
+
+        if ctx["sheet_path"].is_file():
+            comp = compile_experiment_sheet(ctx["sheet_path"], staging_dir)
+            active_meta = staging_dir
+            hw_cfg = comp["hardware"]
+        else:
+            comp = None
+            active_meta = meta_dir
+            hw_cfg = ctx["hardware"]
+
+        rec_df = read_table(active_meta / "recordings.csv")
+        ev_df = read_table(active_meta / "events.csv") if (active_meta / "events.csv").is_file() else pd.DataFrame()
+        ep_df = read_table(active_meta / "epochs.csv") if (active_meta / "epochs.csv").is_file() else pd.DataFrame()
+        gdf_pre = read_table(active_meta / "geometry.csv") if (active_meta / "geometry.csv").is_file() else None
+        mode = str(hw_cfg.get("sorting_mode", "per_channel"))
+        sorter = str(hw_cfg.get("sorter_name", cfg["sorting"]["primary_sorter"]))
+        reref_mode_cfg = str(hw_cfg.get("lfp_rereference_mode") or cfg["lfp"].get("rereference_mode", "none")).strip().lower()
+
+        actual_stream_rates: dict[str, dict[str, float]] = {}
+        lfp_stream_coverage: dict[str, dict[str, float]] = {}
+        notch_mode_norm = _parse_notch_mode(cfg["lfp"].get("notch_mode", "off"))
+        for row in rec_df.to_dict(orient="records"):
+            rid = str(row["recording_id"])
+            lay = RecordingLayout(deriv, rid, sorting_mode=mode, sorter=sorter)
+            wbc_rec = _open_row_stream(row, "WBC", base_dir=ctx["project_dir"])
+            actual_stream_rates[rid] = {"wbc_sampling_rate_hz": float(wbc_rec.get_sampling_frequency())}
+            qc_init, qc_sum = compute_channel_qc(wbc_rec, recording_id=rid, stream_domain="WBC", qc_cfg=cfg["qc"])
+
+            # Fail closed if any declared event lies outside [0, measured duration_s]
+            wbc_dur_s = float(qc_sum.get("duration_s", 0.0))
+            if not ev_df.empty and wbc_dur_s > 0.0 and {"recording_id", "event_time_s"} <= set(ev_df.columns):
+                rec_ev_chk = ev_df.loc[ev_df["recording_id"].astype(str).str.strip() == rid]
+                if not rec_ev_chk.empty:
+                    ev_ts_chk = pd.to_numeric(rec_ev_chk["event_time_s"], errors="coerce").to_numpy(float)
+                    bad_ev_m = (~np.isfinite(ev_ts_chk)) | (ev_ts_chk < 0.0) | (ev_ts_chk > wbc_dur_s + 1e-6)
+                    if np.any(bad_ev_m):
+                        bad_vals = [float(x) for x in ev_ts_chk[bad_ev_m][:5]]
+                        raise ValueError(
+                            f"Out-of-bounds event timestamp(s) for recording {rid!r}: {bad_vals} s "
+                            f"exceed measured recording duration [0.0, {wbc_dur_s:.4f}] s."
+                        )
+
+            # Fail closed if any declared epoch extends outside [0, measured duration_s]
+            if not ep_df.empty and wbc_dur_s > 0.0 and "recording_id" in ep_df.columns:
+                ep_s_col = "start_s" if "start_s" in ep_df.columns else ("epoch_start_sec" if "epoch_start_sec" in ep_df.columns else None)
+                ep_e_col = "stop_s" if "stop_s" in ep_df.columns else ("epoch_stop_sec" if "epoch_stop_sec" in ep_df.columns else None)
+                if ep_s_col is not None and ep_e_col is not None:
+                    rec_ep_chk = ep_df.loc[ep_df["recording_id"].astype(str).str.strip() == rid]
+                    if not rec_ep_chk.empty:
+                        ep_starts = pd.to_numeric(rec_ep_chk[ep_s_col], errors="coerce").to_numpy(float)
+                        ep_stops = pd.to_numeric(rec_ep_chk[ep_e_col], errors="coerce").to_numpy(float)
+                        bad_ep_m = (
+                            (~np.isfinite(ep_starts))
+                            | (~np.isfinite(ep_stops))
+                            | (ep_starts < 0.0)
+                            | (ep_stops <= ep_starts)
+                            | (ep_stops > wbc_dur_s + 1e-6)
+                        )
+                        if np.any(bad_ep_m):
+                            bad_wins = [
+                                (float(s_v), float(e_v))
+                                for s_v, e_v in zip(ep_starts[bad_ep_m][:5], ep_stops[bad_ep_m][:5])
+                            ]
+                            raise ValueError(
+                                f"Out-of-bounds epoch window(s) for recording {rid!r}: {bad_wins} s "
+                                f"exceed measured recording duration [0.0, {wbc_dur_s:.4f}] s."
+                            )
+
+            qc_eff, bad_df, art_sum = scan_artifacts_closed_loop(
+                wbc_rec, qc_init, recording_id=rid, stream_domain="WBC", qc_cfg=cfg["qc"]
+            )
+            usable_ids = qc_eff.loc[qc_eff["is_usable"].astype(bool), "channel_id"].astype(str).tolist()
+            ln_sum = audit_line_noise(
+                wbc_rec, usable_ids, recording_id=rid, candidate_freqs_hz=cfg["qc"].get("line_noise_freqs_hz", (50.0, 60.0))
+            )
+
+            # FIX (P1-3 & P1-4): Dedicated LFP QC/masking for separate LFP streams, AND
+            # anti-aliased full-recording decimation + JOINT (GLOBAL+WBC+LFP) masking when derived from WBC!
+            has_separate_lfp = any(
+                _clean_opt_str(row.get(col)) is not None
+                for col in ("lfp_file_path", "lfp_stream_id", "lfp_stream_name")
+            )
+            if has_separate_lfp:
+                lfp_rec = _open_row_stream(row, "LFP", base_dir=ctx["project_dir"])
+                wbc_t0_s = get_recording_start_time_s(wbc_rec)
+                lfp_t0_s = get_recording_start_time_s(lfp_rec)
+                lfp_offset_s = float(lfp_t0_s - wbc_t0_s)
+                actual_stream_rates[rid]["lfp_sampling_rate_hz"] = float(lfp_rec.get_sampling_frequency())
+                lfp_qc_init, _ = compute_channel_qc(lfp_rec, recording_id=rid, stream_domain="LFP", qc_cfg=cfg["qc"])
+                lfp_qc_eff, lfp_bad_df, _ = scan_artifacts_closed_loop(
+                    lfp_rec, lfp_qc_init, recording_id=rid, stream_domain="LFP", qc_cfg=cfg["qc"]
+                )
+                lfp_usable_ids = lfp_qc_eff.loc[lfp_qc_eff["is_usable"].astype(bool), "channel_id"].astype(str).tolist()
+                lfp_ln_sum = audit_line_noise(
+                    lfp_rec, lfp_usable_ids, recording_id=rid, candidate_freqs_hz=cfg["qc"].get("line_noise_freqs_hz", (50.0, 60.0))
+                )
+                lfp_bad_for_spectra = lfp_bad_df
+                if abs(lfp_offset_s) > 1e-6 and not lfp_bad_df.empty:
+                    lfp_bad_phys = lfp_bad_df.copy()
+                    lfp_bad_phys["start_s"] = pd.to_numeric(lfp_bad_phys["start_s"], errors="coerce") + lfp_offset_s
+                    lfp_bad_phys["stop_s"] = pd.to_numeric(lfp_bad_phys["stop_s"], errors="coerce") + lfp_offset_s
+                else:
+                    lfp_bad_phys = lfp_bad_df
+                combined_bad_df = pd.concat([bad_df, lfp_bad_phys], ignore_index=True) if not lfp_bad_phys.empty else bad_df
+                write_table_pair(lay.qc, "lfp_channel_qc", lfp_qc_init)
+                write_table_pair(lay.artifacts, "lfp_channel_qc_effective", lfp_qc_eff)
+                (lay.qc / "lfp_line_noise_summary.json").write_text(
+                    json.dumps(lfp_ln_sum, indent=2) + "\n", encoding="utf-8"
+                )
+                lfp_mask_domain = "LFP"
+            else:
+                lfp_rec = wbc_rec
+                lfp_offset_s = 0.0
+                lfp_usable_ids = usable_ids
+                lfp_ln_sum = ln_sum
+                lfp_bad_for_spectra = bad_df
+                combined_bad_df = bad_df
+                lfp_mask_domain = "JOINT"
+                _remove_table_pair(lay.qc, "lfp_channel_qc")
+                _remove_table_pair(lay.artifacts, "lfp_channel_qc_effective")
+                if (lay.qc / "lfp_line_noise_summary.json").exists():
+                    (lay.qc / "lfp_line_noise_summary.json").unlink()
+
+            save_qc_outputs(lay.qc, lay.artifacts, qc_init, qc_eff, combined_bad_df, qc_sum, art_sum, ln_sum)
+
+            drift_df, drift_sum = audit_recording_drift(
+                wbc_rec, recording_id=rid, usable_channel_ids=usable_ids, bad_intervals=combined_bad_df, drift_cfg=cfg["drift_audit"]
+            )
+            save_drift_audit(lay.drift_audit, drift_df, drift_sum)
+
+            # Anti-aliased full-recording LFP extraction (zero 600s cap, zero folding/aliasing!)
+            lfp_arr, lfp_sf = extract_antialiased_lfp(lfp_rec, lfp_usable_ids, target_sf_hz=1000.0)
+            lfp_dur_s = lfp_arr.shape[0] / lfp_sf if lfp_sf > 0 else 0.0
+            lfp_stream_coverage[rid] = {
+                "start_s": float(lfp_offset_s),
+                "stop_s": float(lfp_offset_s + lfp_dur_s),
+                "duration_s": float(lfp_dur_s),
+            }
+            if has_separate_lfp:
+                (lay.qc / "lfp_qc_summary.json").write_text(
+                    json.dumps(
+                        {
+                            "recording_id": rid,
+                            "stream_id": "LFP",
+                            "lfp_start_time_s": float(lfp_offset_s),
+                            "lfp_stop_time_s": float(lfp_offset_s + lfp_dur_s),
+                            "lfp_duration_s": float(lfp_dur_s),
+                            "sampling_rate_hz": float(lfp_rec.get_sampling_frequency()),
+                        },
+                        indent=2,
+                    )
+                    + "\n",
+                    encoding="utf-8",
+                )
+            elif (lay.qc / "lfp_qc_summary.json").exists():
+                (lay.qc / "lfp_qc_summary.json").unlink()
+            pad_s = float(cfg["qc"].get("mask_padding_sec", 0.5))
+
+            spans_by_ch = {
+                ch: subtract_intervals(
+                    0.0,
+                    lfp_dur_s,
+                    domain_masks_for_recording(
+                        lfp_bad_for_spectra,
+                        rid,
+                        domain=lfp_mask_domain,
+                        channel_ids=[ch],
+                        pad_s=pad_s,
+                        total_duration_s=lfp_dur_s,
+                    ),
+                )
+                for ch in lfp_usable_ids
+            }
+            common_clean = subtract_intervals(
+                0.0,
+                lfp_dur_s,
+                domain_masks_for_recording(
+                    lfp_bad_for_spectra,
+                    rid,
+                    domain=lfp_mask_domain,
+                    channel_ids=lfp_usable_ids,
+                    pad_s=pad_s,
+                    total_duration_s=lfp_dur_s,
+                ),
+            )
+            explicit_mains_hz = cfg["lfp"].get("mains_freq_hz")
+            if notch_mode_norm == "on":
+                if explicit_mains_hz is not None:
+                    active_notches = [float(explicit_mains_hz)]
+                elif lfp_ln_sum.get("dominant_mains_hz"):
+                    active_notches = [float(lfp_ln_sum["dominant_mains_hz"])]
+                else:
+                    active_notches = []
+            elif notch_mode_norm == "auto":
+                if lfp_ln_sum.get("dominant_mains_hz"):
+                    active_notches = [float(explicit_mains_hz)] if explicit_mains_hz is not None else [float(lfp_ln_sum["dominant_mains_hz"])]
+                else:
+                    active_notches = []
+            else:
+                active_notches = []
+            if active_notches:
+                lfp_arr, _ = apply_per_channel_notch(
+                    lfp_arr, lfp_sf, lfp_usable_ids, spans_by_ch,
+                    notch_freqs_hz=active_notches,
+                    notch_q=float(cfg["lfp"].get("notch_q", 30.0)),
+                    min_settle_factor=float(cfg["lfp"].get("notch_min_settle_factor", 3.0)),
+                )
+
+            lfp_arr_ref, lfp_ref_ids, reref_meta = apply_lfp_rereference(
+                lfp_arr,
+                lfp_usable_ids,
+                mode=reref_mode_cfg,
+                geometry_df=gdf_pre,
+                lfp_input_reference=str(row.get("lfp_input_reference", "hardware_native")),
+            )
+            if reref_mode_cfg == "bipolar_adjacent":
+                spans_by_ch_ref: dict[str, list[tuple[float, float]]] = {}
+                for b_id in lfp_ref_ids:
+                    if "-" in b_id:
+                        ca, cb = b_id.split("-", 1)
+                        spans_by_ch_ref[b_id] = intersect_intervals(spans_by_ch.get(ca, []), spans_by_ch.get(cb, []))
+                    else:
+                        spans_by_ch_ref[b_id] = spans_by_ch.get(b_id, common_clean)
+            else:
+                spans_by_ch_ref = {ch: spans_by_ch.get(ch, common_clean) for ch in lfp_ref_ids}
+
+            dpss_cfg_lfp = {
+                "dpss_window_sec": float(cfg["lfp"].get("dpss_window_sec", 6.0)),
+                "dpss_step_sec": float(cfg["lfp"].get("dpss_step_sec", 1.0)),
+                "dpss_nw": float(cfg["lfp"].get("dpss_nw", 3.0)),
+                "dpss_ktap": int(cfg["lfp"].get("dpss_ktap", 5)),
+            }
+            psd_method_lfp = str(cfg["lfp"].get("psd_method", "welch")).strip().lower()
+            bands = {k: (float(v[0]), float(v[1])) for k, v in cfg["lfp"]["bands"].items()}
+            bp_df, ap_df, cpl_df, _ = compute_recording_lfp_products(
+                lfp_arr_ref,
+                lfp_sf,
+                lfp_ref_ids,
+                recording_id=rid,
+                clean_spans_by_channel=spans_by_ch_ref,
+                common_clean_spans=common_clean,
+                bands=bands,
+                events_df=None,
+                nperseg_sec=float(cfg["lfp"].get("welch_nperseg_sec", 2.0)),
+                edge_trim_sec=float(cfg["lfp"].get("edge_trim_sec", 2.0)),
+                phase_filter_cycles=float(cfg["lfp"].get("phase_evoked_filter_cycles", 3.0)),
+                psd_method=psd_method_lfp,
+                dpss_cfg=dpss_cfg_lfp,
+                notched_freqs_hz=active_notches,
+                volume_conduction_risk=str(reref_meta.get("volume_conduction_risk", "unspecified")),
+                max_coupling_channels=int(cfg["lfp"].get("max_coupling_channels", 128)),
+                stream_start_time_s=lfp_offset_s,
+            )
+
+            # Determine strictly causal notch parameters BEFORE saving lfp_trace_1khz.npz
+            if notch_mode_norm == "on":
+                if explicit_mains_hz is not None:
+                    causal_fixed_notches = [float(explicit_mains_hz)]
+                    causal_auto_cands = []
+                else:
+                    causal_fixed_notches = []
+                    causal_auto_cands = list(cfg["qc"].get("line_noise_freqs_hz", (50.0, 60.0)))
+            elif notch_mode_norm == "auto":
+                causal_fixed_notches = []
+                causal_auto_cands = (
+                    [float(explicit_mains_hz)]
+                    if explicit_mains_hz is not None
+                    else list(cfg["qc"].get("line_noise_freqs_hz", (50.0, 60.0)))
+                )
+            else:
+                causal_fixed_notches = []
+                causal_auto_cands = []
+
+            # Section B1: Persist decimated ~1 kHz LFP trace (`lfp_trace_1khz.npz`), including strictly causal
+            # un-notched FIR-decimated traces (`causal_traces_uV`) for zero-leakage `bundle.compute_event_pre_onset_phases()`!
+            lfp_trace_p = lay.lfp / "lfp_trace_1khz.npz"
+            if bool(cfg["lfp"].get("persist_decimated_trace", True)) and lfp_arr_ref.size > 0:
+                causal_raw_arr, causal_sf, causal_step, causal_aa_delay = extract_causal_decimated_lfp(
+                    lfp_rec, lfp_usable_ids, target_sf_hz=1000.0
+                )
+                causal_ref_arr, _, _ = apply_lfp_rereference(
+                    causal_raw_arr,
+                    lfp_usable_ids,
+                    mode=reref_mode_cfg,
+                    geometry_df=gdf_pre,
+                    lfp_input_reference=str(row.get("lfp_input_reference", "hardware_native")),
+                )
+                lay.lfp.mkdir(parents=True, exist_ok=True)
+                np.savez_compressed(
+                    lfp_trace_p,
+                    traces_uV=lfp_arr_ref.astype(np.float32, copy=False),
+                    causal_traces_uV=causal_ref_arr.astype(np.float32, copy=False),
+                    fs_hz=np.float64(lfp_sf),
+                    causal_fs_hz=np.float64(causal_sf),
+                    raw_fs_hz=np.float64(lfp_rec.get_sampling_frequency()),
+                    decimation_step=np.int64(causal_step),
+                    causal_aa_delay_samples=np.int64(causal_aa_delay),
+                    channel_ids=np.asarray(lfp_ref_ids, dtype=str),
+                    start_time_s=np.float64(lfp_offset_s),
+                    rereference_mode=np.asarray(reref_mode_cfg),
+                    notch_mode=np.asarray(notch_mode_norm),
+                    fixed_notches_hz=np.asarray(causal_fixed_notches, dtype=np.float64),
+                    auto_notch_candidates_hz=np.asarray(causal_auto_cands, dtype=np.float64),
+                )
+            elif lfp_trace_p.exists():
+                lfp_trace_p.unlink()
+
+            if bool(cfg["lfp"].get("enable_epoch_spectra", True)) and not ep_df.empty and lfp_arr_ref.size > 0:
+                ep_bp_df = compute_epoch_lfp_band_power(
+                    lfp_arr_ref,
+                    lfp_sf,
+                    lfp_ref_ids,
+                    recording_id=rid,
+                    epochs_df=ep_df,
+                    clean_spans_by_channel={
+                        ch: [(a + lfp_offset_s, b + lfp_offset_s) for a, b in sps]
+                        for ch, sps in spans_by_ch_ref.items()
+                    },
+                    bands=bands,
+                    nperseg_sec=float(cfg["lfp"].get("welch_nperseg_sec", 2.0)),
+                    psd_method=psd_method_lfp,
+                    dpss_cfg=dpss_cfg_lfp,
+                    stream_start_time_s=lfp_offset_s,
+                )
+            else:
+                ep_bp_df = pd.DataFrame()
+
+            if bool(cfg["lfp"].get("enable_state_windows", True)) and lfp_arr_ref.size > 0 and common_clean:
+                state_segs = []
+                for cs, ce in common_clean:
+                    i0 = max(0, int(round(cs * lfp_sf)))
+                    i1 = min(lfp_arr_ref.shape[0], int(round(ce * lfp_sf)))
+                    if i1 > i0:
+                        state_segs.append({"start_sec": float(cs + lfp_offset_s), "data": lfp_arr_ref[i0:i1, :]})
+                st_df = (
+                    window_lzc_pac_states(
+                        state_segs,
+                        lfp_sf,
+                        window_sec=float(cfg["lfp"].get("state_window_sec", 10.0)),
+                        step_sec=float(cfg["lfp"].get("state_step_sec", 5.0)),
+                        edge_trim_sec=float(cfg["lfp"].get("edge_trim_sec", 2.0)),
+                        seed=int(cfg.get("project", {}).get("random_seed", 1729)),
+                    )
+                    if state_segs
+                    else pd.DataFrame()
+                )
+                if not st_df.empty:
+                    st_df.insert(0, "recording_id", rid)
+            else:
+                st_df = pd.DataFrame()
+
+            raw_pre_pb = cfg["lfp"].get("pre_onset_phase_band_hz", [4.0, 8.0])
+            if not isinstance(raw_pre_pb, (list, tuple)) or len(raw_pre_pb) != 2:
+                raise ValueError(
+                    f"lfp.pre_onset_phase_band_hz must be a 2-element [lo_hz, hi_hz] sequence; got {raw_pre_pb!r}"
+                )
+            pb_lo, pb_hi = float(raw_pre_pb[0]), float(raw_pre_pb[1])
+            if not (np.isfinite(pb_lo) and np.isfinite(pb_hi) and 0.0 < pb_lo < pb_hi):
+                raise ValueError(
+                    f"lfp.pre_onset_phase_band_hz must satisfy finite 0 < lo_hz < hi_hz; got {raw_pre_pb!r}"
+                )
+            pre_onset_band_cfg = (pb_lo, pb_hi)
+
+            # Strictly causal pre-onset phase directly from raw stream (< t_onset samples ONLY!).
+            # Uses `causal_fixed_notches` / `causal_auto_cands` computed above (never gated on post-onset samples!).
+            ph_df = compute_causal_event_pre_onset_phases_from_recording(
+                lfp_rec,
+                lfp_usable_ids,
+                recording_id=rid,
+                clean_spans_by_channel=None,
+                events_df=ev_df if not ev_df.empty else None,
+                target_sf_hz=1000.0,
+                phase_band=pre_onset_band_cfg,
+                filter_cycles=float(cfg["lfp"].get("phase_evoked_filter_cycles", 3.0)),
+                notch_freqs_hz=causal_fixed_notches,
+                auto_notch_candidates_hz=causal_auto_cands,
+                stream_start_time_s=lfp_offset_s,
+                causal_qc_cfg=cfg["qc"],
+                causal_stream_domain="LFP" if has_separate_lfp else "WBC",
+                rereference_mode=reref_mode_cfg,
+                geometry_df=gdf_pre,
+                lfp_input_reference=str(row.get("lfp_input_reference", "hardware_native")),
+            )
+            for stem, tbl in (
+                ("lfp_band_power", bp_df),
+                ("lfp_aperiodic", ap_df),
+                ("lfp_coupling", cpl_df),
+                ("event_pre_onset_phases", ph_df),
+                ("lfp_epoch_band_power", ep_bp_df),
+                ("lfp_state_windows", st_df),
+            ):
+                if not tbl.empty:
+                    write_table_pair(lay.lfp, stem, tbl)
+                else:
+                    # FIX (P1): Remove stale derived files when current run produces empty table!
+                    _remove_table_pair(lay.lfp, stem)
+
+        # Atomically promote staged metadata ONLY after all recordings pass QC + LFP!
+        if staging_dir.is_dir():
+            if meta_dir.exists():
+                shutil.rmtree(meta_dir)
+            staging_dir.rename(meta_dir)
+            if comp is not None:
+                typer.echo(f"Compiled {comp['n_recordings']} recordings ({comp['n_animals']} animals) -> {meta_dir}")
+
+        meta_files_present = sorted(
+            fname
+            for fname in ("recordings.csv", "hardware_topology.json", "events.csv", "epochs.csv", "regions.csv", "geometry.csv")
+            if (meta_dir / fname).is_file()
+        )
+        rec_committed = read_table(meta_dir / "recordings.csv")
+        src_paths, src_bindings = compute_precheck_source_bindings(
+            rec_committed,
+            actual_stream_rates=actual_stream_rates,
+            base_dir=ctx["project_dir"],
+        )
+        write_run_manifest(
+            precheck_manifest_p,
+            command="ephys:precheck",
+            inputs=[*(meta_dir / fname for fname in meta_files_present), *src_paths],
+            config={"hardware": hw_cfg, "qc": cfg["qc"], "lfp": cfg["lfp"]},
+            extra={
+                "present_metadata_files": meta_files_present,
+                "recording_source_bindings": src_bindings,
+                "actual_stream_sampling_rates_hz": actual_stream_rates,
+                "lfp_stream_coverage_s": lfp_stream_coverage,
+                "lfp_band_algorithm_version": LFP_BAND_ALGORITHM_VERSION,
+                "lfp_band_integration_algorithm": LFP_BAND_INTEGRATION_ALGORITHM,
+                "lfp_rereference_mode": reref_mode_cfg,
+                "experiment_sheet_sha256": full_sha256(ctx["sheet_path"]) if ctx["sheet_path"].is_file() else None,
+                "qc_lfp_config_sha256": canonical_json_sha256({"qc": cfg["qc"], "lfp": cfg["lfp"]}),
+            },
+        )
+        qc_html = generate_qc_report_html(deriv)
+        _update_state(ctx["project_dir"], phase="precheck_complete", qc_report_html=str(qc_html))
+        typer.echo(f"Precheck complete! Inspect QC report: {qc_html}")
+
+    @app.command("upstream", rich_help_panel=PROJECT_PANEL)
+    def upstream_cmd(
+        project: Annotated[Path, typer.Argument(help="Project folder.")],
+        config: Annotated[Path | None, typer.Option("--config", "-c")] = None,
+    ) -> None:
+        """Run masked spike sorting, extract waveforms, and export `unit_review.html` (STOPS for human review)."""
+        ctx = _resolve_context(project, config_override=config, require_config=True)
+        deriv: Path = ctx["derivatives_dir"]
+        cfg = load_config(ctx["config_path"])
+
+        # Enforce fresh precheck completion before sorting (fail closed if workbook or QC/LFP config drifted!)
+        precheck_manifest_p = deriv / "qc_precheck_manifest.json"
+        pre_mf = read_run_manifest(precheck_manifest_p)
+        if pre_mf is None:
+            raise RuntimeError(
+                f"Missing precheck completion manifest ({precheck_manifest_p}); run `ephys precheck` before `ephys upstream`."
+            )
+        stale_pre = stale_manifest_inputs(precheck_manifest_p)
+        if stale_pre:
+            raise RuntimeError(
+                f"Metadata or raw WBC/LFP input files changed since `ephys precheck` ({stale_pre}); run `ephys precheck` before `ephys upstream`."
+            )
+        pre_extra = pre_mf.get("extra") or {}
+        rec_sh_sha = pre_extra.get("experiment_sheet_sha256")
+        if rec_sh_sha and ctx["sheet_path"].is_file() and full_sha256(ctx["sheet_path"]) != str(rec_sh_sha):
+            raise RuntimeError(
+                f"experiment_sheet.xlsx ({ctx['sheet_path']}) was modified after `ephys precheck`; run `ephys precheck` before `ephys upstream`."
+            )
+        rec_ql_sha = pre_extra.get("qc_lfp_config_sha256")
+        if rec_ql_sha and canonical_json_sha256({"qc": cfg["qc"], "lfp": cfg["lfp"]}) != str(rec_ql_sha):
+            raise RuntimeError(
+                "QC/LFP configuration changed since `ephys precheck`; re-run `ephys precheck` before `ephys upstream`."
+            )
+
+        meta_dir = deriv / "metadata"
+        hw_cfg = json.loads((meta_dir / "hardware_topology.json").read_text(encoding="utf-8"))
+        if "enable_channel_mua" in hw_cfg:
+            cfg.setdefault("sorting", {})["enable_channel_mua"] = bool(hw_cfg["enable_channel_mua"])
+        rec_df = read_table(meta_dir / "recordings.csv")
+
+        mode = str(hw_cfg["sorting_mode"])
+        sorter = str(hw_cfg.get("sorter_name", cfg["sorting"]["primary_sorter"]))
+
+        geom_xy: dict[str, tuple[float, float]] | None = None
+        geom_p = meta_dir / "geometry.csv"
+        if geom_p.is_file():
+            gdf = read_table(geom_p)
+            geom_xy = {
+                str(r.channel_id): (float(r.x_um), float(r.y_um))
+                for r in gdf.itertuples(index=False)
+            }
+        reg_df = read_table(meta_dir / "regions.csv") if (meta_dir / "regions.csv").is_file() else pd.DataFrame()
+
+        review_pages: list[str] = []
+        for row in rec_df.to_dict(orient="records"):
+            rid = str(row["recording_id"])
+            lay = RecordingLayout(deriv, rid, sorting_mode=mode, sorter=sorter)
+            qc_eff = read_table(lay.artifacts / EFFECTIVE_CHANNEL_QC_NAME)
+            bad_df = read_table(lay.artifacts / "bad_intervals.parquet")
+            usable_ids = qc_eff.loc[qc_eff["is_usable"].astype(bool), "channel_id"].astype(str).tolist()
+            wbc_rec = _open_row_stream(row, "WBC", base_dir=ctx["project_dir"])
+
+            reg_map: dict[str, str] | None = None
+            if not reg_df.empty:
+                sub_r = reg_df.loc[
+                    (reg_df["recording_id"].fillna("").astype(str).isin({"", rid}))
+                    & (reg_df["stream_id"].fillna("WBC").astype(str).str.upper() == "WBC")
+                ]
+                if not sub_r.empty:
+                    reg_map = dict(zip(sub_r["channel_id"].astype(str), sub_r["region"].astype(str)))
+
+            sort_recording(
+                wbc_rec,
+                recording_id=rid,
+                usable_channel_ids=usable_ids,
+                bad_intervals=bad_df,
+                hardware_cfg=hw_cfg,
+                pipeline_cfg=cfg,
+                sorting_dir=lay.sorting,
+                prepared_wbc_dir=lay.prepared_wbc,
+                input_reference_status=str(row.get("wb_input_reference", "unknown")),
+                region_by_channel=reg_map,
+                geometry_xy=geom_xy,
+                recording_row=row,
+            )
+            rev_info = export_unit_review(
+                review_dir=lay.review,
+                quality_metrics_path=lay.sorting / AUTOMATIC_METRICS_NAME,
+                waveform_templates_path=lay.sorting / "waveform_templates.parquet",
+                curation_cfg=cfg["curation"],
+                recording_id=rid,
+            )
+            review_pages.append(rev_info["review_html"])
+
+        cohort_html = generate_cohort_review_html(
+            deriv,
+            rec_df["recording_id"].astype(str).tolist(),
+            sorting_mode=mode,
+            sorter=sorter,
+            curation_cfg=cfg["curation"],
+        )
+        _update_state(
+            ctx["project_dir"],
+            phase="awaiting_manual_review",
+            review_pages=review_pages,
+            cohort_review_html=str(cohort_html),
+        )
+        typer.echo("Upstream sorting finished. MANDATORY HUMAN REVIEW REQUIRED:")
+        typer.echo(f"  Unified Cohort Review (recommended): {cohort_html}")
+        for p in review_pages:
+            typer.echo(f"  Per-recording Review: {p}")
+        typer.echo(f"After exporting curation_overrides.csv, run: ephys resume {ctx['project_dir']} --review-csv <CSV_OR_DIR>")
+
+    @app.command("resume", rich_help_panel=PROJECT_PANEL)
+    def resume_cmd(
+        project: Annotated[Path, typer.Argument(help="Project folder.")],
+        review_csv: Annotated[Path | None, typer.Option("--review-csv", help="Path to exported curation_overrides.csv (single-rec or cohort CSV)")] = None,
+        config: Annotated[Path | None, typer.Option("--config", "-c")] = None,
+    ) -> None:
+        """Apply & SHA-256-verify human SUA review CSV(s) and freeze immutable `derivatives/bundle_lock.json`."""
+        ctx = _resolve_context(project, config_override=config, require_config=True)
+        deriv: Path = ctx["derivatives_dir"]
+        cfg = load_config(ctx["config_path"])
+
+        # Enforce fresh precheck completion before sorting (fail closed if workbook or QC/LFP config drifted!)
+        precheck_manifest_p = deriv / "qc_precheck_manifest.json"
+        pre_mf = read_run_manifest(precheck_manifest_p)
+        if pre_mf is None:
+            raise RuntimeError(
+                f"Missing precheck completion manifest ({precheck_manifest_p}); run `ephys precheck` before `ephys upstream`."
+            )
+        stale_pre = stale_manifest_inputs(precheck_manifest_p)
+        if stale_pre:
+            raise RuntimeError(
+                f"Metadata or raw WBC/LFP input files changed since `ephys precheck` ({stale_pre}); run `ephys precheck` before `ephys upstream`."
+            )
+        pre_extra = pre_mf.get("extra") or {}
+        rec_sh_sha = pre_extra.get("experiment_sheet_sha256")
+        if rec_sh_sha and ctx["sheet_path"].is_file() and full_sha256(ctx["sheet_path"]) != str(rec_sh_sha):
+            raise RuntimeError(
+                f"experiment_sheet.xlsx ({ctx['sheet_path']}) was modified after `ephys precheck`; run `ephys precheck` before `ephys upstream`."
+            )
+        rec_ql_sha = pre_extra.get("qc_lfp_config_sha256")
+        if rec_ql_sha and canonical_json_sha256({"qc": cfg["qc"], "lfp": cfg["lfp"]}) != str(rec_ql_sha):
+            raise RuntimeError(
+                "QC/LFP configuration changed since `ephys precheck`; re-run `ephys precheck` before `ephys upstream`."
+            )
+
+        meta_dir = deriv / "metadata"
+        hw_cfg = json.loads((meta_dir / "hardware_topology.json").read_text(encoding="utf-8"))
+        if "enable_channel_mua" in hw_cfg:
+            cfg.setdefault("sorting", {})["enable_channel_mua"] = bool(hw_cfg["enable_channel_mua"])
+        rec_df = read_table(meta_dir / "recordings.csv")
+
+        mode = str(hw_cfg["sorting_mode"])
+        sorter = str(hw_cfg.get("sorter_name", cfg["sorting"]["primary_sorter"]))
+
+        # FIX (P1-7 & atomic cohort review): Validate EVERY recording's overrides BEFORE
+        # writing a single curation decision to disk, using an auto-cleaned staging directory
+        # for split cohort CSVs so a late-recording failure leaves prior recordings untouched!
+        rec_ids_list = rec_df["recording_id"].astype(str).tolist()
+        with tempfile.TemporaryDirectory(prefix="ephys_cohort_review_") as tmp_rev_dir:
+            split_cohort_paths: dict[str, Path] = {}
+            if review_csv is not None:
+                rc = Path(review_csv).expanduser().resolve()
+                if not rc.exists():
+                    raise typer.BadParameter(f"--review-csv path does not exist: {rc}")
+                if rc.is_file():
+                    if len(rec_ids_list) == 1:
+                        split_cohort_paths[rec_ids_list[0]] = rc
+                    else:
+                        # Combined cohort CSV: must carry valid recording_id column covering ALL recordings
+                        cohort_ov = pd.read_csv(rc, dtype=str, keep_default_na=False)
+                        if "recording_id" not in cohort_ov.columns:
+                            raise typer.BadParameter(
+                                f"Combined --review-csv ({rc}) for a {len(rec_ids_list)}-recording cohort "
+                                "must contain a 'recording_id' column (or pass a directory containing per-recording CSVs)."
+                            )
+                        present_rids = set(cohort_ov["recording_id"].astype(str).str.strip())
+                        missing_rids = sorted(set(rec_ids_list) - present_rids)
+                        if missing_rids:
+                            raise typer.BadParameter(
+                                f"Combined --review-csv ({rc}) is missing review rows for recording(s): {missing_rids}"
+                            )
+                        for idx_r, rid in enumerate(rec_ids_list):
+                            sub_ov = cohort_ov.loc[cohort_ov["recording_id"].astype(str).str.strip() == rid].copy()
+                            staged = Path(tmp_rev_dir) / f"rec_{idx_r:04d}_curation_overrides.csv"
+                            sub_ov.to_csv(staged, index=False)
+                            split_cohort_paths[rid] = staged
+                elif rc.is_dir():
+                    combined_in_dir = rc / "curation_overrides.csv"
+                    used_combined_dir = False
+                    if combined_in_dir.is_file() and len(rec_ids_list) > 1:
+                        try:
+                            cohort_ov_d = pd.read_csv(combined_in_dir, dtype=str, keep_default_na=False)
+                            if "recording_id" in cohort_ov_d.columns:
+                                pres_d = set(cohort_ov_d["recording_id"].astype(str).str.strip())
+                                if set(rec_ids_list) <= pres_d:
+                                    for idx_r, rid in enumerate(rec_ids_list):
+                                        sub_ov = cohort_ov_d.loc[cohort_ov_d["recording_id"].astype(str).str.strip() == rid].copy()
+                                        staged = Path(tmp_rev_dir) / f"rec_{idx_r:04d}_curation_overrides.csv"
+                                        sub_ov.to_csv(staged, index=False)
+                                        split_cohort_paths[rid] = staged
+                                    used_combined_dir = True
+                        except Exception:
+                            used_combined_dir = False
+                    if not used_combined_dir:
+                        for rid in rec_ids_list:
+                            cand0 = rc / f"{rid}__curation_overrides.csv"
+                            cand1 = rc / f"{rid}_curation_overrides.csv"
+                            cand2 = rc / rid / "curation_overrides.csv"
+                            if cand0.is_file():
+                                split_cohort_paths[rid] = cand0
+                            elif cand1.is_file():
+                                split_cohort_paths[rid] = cand1
+                            elif cand2.is_file():
+                                split_cohort_paths[rid] = cand2
+                            elif len(rec_ids_list) == 1 and combined_in_dir.is_file():
+                                split_cohort_paths[rid] = combined_in_dir
+                            else:
+                                raise typer.BadParameter(
+                                    f"--review-csv directory ({rc}) lacks review file for recording {rid!r} "
+                                    f"(expected {cand0.name}, {cand1.name}, or {rid}/curation_overrides.csv)."
+                                )
+
+            # Phase 1: Pure read-only validation across ALL recordings (zero disk mutations on failure)
+            prepared_reviews: list[dict[str, Any]] = []
+            for rid in rec_ids_list:
+                lay = RecordingLayout(deriv, rid, sorting_mode=mode, sorter=sorter)
+                ov_path = split_cohort_paths[rid] if review_csv is not None else (lay.review / "curation_overrides.csv")
+                prepared_reviews.append(
+                    prepare_manual_review(
+                        review_dir=lay.review,
+                        quality_metrics_path=lay.sorting / AUTOMATIC_METRICS_NAME,
+                        overrides_csv_path=ov_path,
+                        curation_cfg=cfg["curation"],
+                    )
+                )
+
+            # Phase 2 + Phase 3 (Transactional): Snapshot every recording's review & features dir
+            # plus bundle_lock.json so ANY failure during commit OR freeze_canonical_bundle
+            # (e.g., missing/stale precheck manifest, out-of-bounds epochs, corrupted spikes)
+            # cleanly rolls back ALL review decisions and leaves disk byte-for-byte unchanged!
+            backup_root = Path(tmp_rev_dir) / "_rollback_snapshot"
+            backup_root.mkdir(parents=True, exist_ok=True)
+            rev_snapshots: list[tuple[Path, Path | None]] = []
+            feat_snapshots: list[tuple[Path, Path | None]] = []
+            for idx_b, rid in enumerate(rec_ids_list):
+                lay = RecordingLayout(deriv, rid, sorting_mode=mode, sorter=sorter)
+                if lay.review.exists():
+                    b_rev = backup_root / f"rev_{idx_b:04d}"
+                    shutil.copytree(lay.review, b_rev)
+                    rev_snapshots.append((lay.review, b_rev))
+                else:
+                    rev_snapshots.append((lay.review, None))
+                for fname_f in ("sorted_unit_spikes.parquet", "sorted_unit_spikes.csv"):
+                    fp_f = lay.features / fname_f
+                    if fp_f.is_file():
+                        b_f = backup_root / f"feat_{idx_b:04d}_{fname_f}"
+                        shutil.copy2(fp_f, b_f)
+                        feat_snapshots.append((fp_f, b_f))
+                    else:
+                        feat_snapshots.append((fp_f, None))
+
+            lock_p = bundle_lock_path(deriv)
+            lock_backup = backup_root / "bundle_lock.json"
+            had_lock = lock_p.is_file()
+            if had_lock:
+                shutil.copy2(lock_p, lock_backup)
+
+            try:
+                for prep in prepared_reviews:
+                    commit_manual_review(prep)
+
+                bundle = freeze_canonical_bundle(
+                    deriv,
+                    experimental_design=str(hw_cfg["experimental_design"]),
+                    electrode_type=str(hw_cfg["electrode_type"]),
+                    sorting_mode=mode,
+                    sorter=sorter,
+                    curation_cfg=cfg["curation"],
+                    recording_is_animal=bool(hw_cfg.get("recording_is_animal", False)),
+                    hardware_cfg=hw_cfg,
+                    pipeline_cfg=cfg,
+                )
+            except BaseException:
+                for rev_dir_p, bak_p in rev_snapshots:
+                    if rev_dir_p.exists():
+                        shutil.rmtree(rev_dir_p)
+                    if bak_p is not None and bak_p.exists():
+                        shutil.copytree(bak_p, rev_dir_p)
+                for feat_p, bak_f in feat_snapshots:
+                    if bak_f is not None and bak_f.is_file():
+                        feat_p.parent.mkdir(parents=True, exist_ok=True)
+                        shutil.copy2(bak_f, feat_p)
+                    elif feat_p.is_file():
+                        feat_p.unlink()
+                if had_lock and lock_backup.is_file():
+                    shutil.copy2(lock_backup, lock_p)
+                elif not had_lock and lock_p.is_file():
+                    lock_p.unlink()
+                raise
+        _update_state(ctx["project_dir"], phase="bundle_locked", bundle_lock=str(bundle_lock_path(deriv)))
+        typer.echo(f"Manual review verified! Locked CanonicalEphysBundle: {bundle_lock_path(deriv)}")
+        typer.echo(f"  Recordings locked : {len(bundle.recording_ids)}")
+
+    @app.command("analyze", rich_help_panel=PROJECT_PANEL)
+    def analyze_cmd(
+        project: Annotated[Path, typer.Argument(help="Project folder or derivatives dir.")],
+        recipe: Annotated[str, typer.Option("--recipe", "-r", help=f"One of: {', '.join(AVAILABLE_RECIPES)}")],
+        event_name: Annotated[str | None, typer.Option("--event-name")] = None,
+        pre_s: Annotated[float, typer.Option("--pre-sec")] = 5.0,
+        post_s: Annotated[float, typer.Option("--post-sec")] = 5.0,
+        baseline_start_s: Annotated[float, typer.Option("--baseline-start-sec")] = -5.0,
+        baseline_stop_s: Annotated[float, typer.Option("--baseline-stop-sec")] = 0.0,
+        response_start_s: Annotated[float, typer.Option("--response-start-sec")] = 0.0,
+        response_stop_s: Annotated[float, typer.Option("--response-stop-sec")] = 5.0,
+        overlap_policy: Annotated[str, typer.Option("--overlap-policy")] = "exclude",
+        baseline_phase: Annotated[str | None, typer.Option("--baseline-phase")] = None,
+        treatment_phase: Annotated[str | None, typer.Option("--treatment-phase")] = None,
+        vehicle_arm: Annotated[str | None, typer.Option("--vehicle-arm")] = None,
+        treatment_arm: Annotated[str | None, typer.Option("--treatment-arm")] = None,
+        minimum_n_for_test: Annotated[int | None, typer.Option("--min-n")] = None,
+        use_mua_fallback: Annotated[bool, typer.Option("--use-mua-fallback/--no-use-mua-fallback", help="Fallback to locked channel-level MUA when 0 curated SUA units exist.")] = False,
+        inference_level: Annotated[str, typer.Option("--inference-level", help="Statistical unit level: 'animal' (primary default), 'sub_animal', or 'both' (retains unit/channel tests with pseudoreplication caution).")] = "animal",
+    ) -> None:
+        """Run a built-in downstream recipe in seconds strictly from frozen `bundle_lock.json`."""
+        ctx = _resolve_context(project)
+        cfg_an = load_config(ctx["config_path"]) if ctx["config_path"] is not None else load_config(None)
+        eff_min_n = (
+            int(minimum_n_for_test)
+            if minimum_n_for_test is not None
+            else int(cfg_an.get("project", {}).get("minimum_n_for_test", 6))
+        )
+        res = run_standard_recipe(
+            ctx["derivatives_dir"],
+            recipe,
+            event_name=event_name,
+            pre_s=pre_s,
+            post_s=post_s,
+            baseline_start_s=baseline_start_s,
+            baseline_stop_s=baseline_stop_s,
+            response_start_s=response_start_s,
+            response_stop_s=response_stop_s,
+            overlap_policy=overlap_policy,
+            baseline_phase=baseline_phase,
+            treatment_phase=treatment_phase,
+            vehicle_arm=vehicle_arm,
+            treatment_arm=treatment_arm,
+            minimum_n_for_test=eff_min_n,
+            use_mua_fallback=use_mua_fallback,
+            inference_level=inference_level,
+        )
+        if str(inference_level).strip().lower() != "animal":
+            typer.secho(
+                "[CAUTION / 伪重复提示] Sub-animal statistical tables were retained alongside primary outputs. "
+                "Observations from the same animal are non-independent — interpret p/q values cautiously alongside animal-level results.",
+                fg=typer.colors.YELLOW,
+            )
+        typer.echo(f"Recipe '{recipe}' finished: {json.dumps(res, ensure_ascii=False)}")
+
+    @app.command("status", rich_help_panel=PROJECT_PANEL)
+    def status_cmd(
+        project: Annotated[Path, typer.Argument(help="Project folder.")],
+        as_json: Annotated[bool, typer.Option("--json")] = False,
+    ) -> None:
+        """Show per-recording QC, drift, sorting, manual review, and bundle-lock status."""
+        ctx = _resolve_context(project)
+        deriv: Path = ctx["derivatives_dir"]
+        hw = ctx["hardware"]
+        mode = str(hw.get("sorting_mode", "per_channel"))
+        sorter = str(hw.get("sorter_name", "mountainsort5"))
+        lock_ok, lock_state, lock_reason, _ = verify_bundle_lock_status(deriv)
+        meta_rec_p = deriv / "metadata" / "recordings.csv"
+        if meta_rec_p.is_file():
+            meta_rec_df = read_table(meta_rec_p)
+            active_rids = (
+                list(
+                    dict.fromkeys(
+                        str(r).strip()
+                        for r in meta_rec_df["recording_id"].dropna().tolist()
+                        if str(r).strip()
+                    )
+                )
+                if "recording_id" in meta_rec_df.columns
+                else list_recording_ids(deriv)
+            )
+        else:
+            active_rids = list_recording_ids(deriv)
+        rows = []
+        for rid in active_rids:
+            lay = RecordingLayout(deriv, rid, sorting_mode=mode, sorter=sorter)
+            rows.append(
+                {
+                    "recording_id": rid,
+                    "qc": "done" if (lay.artifacts / "bad_intervals.parquet").is_file() else "pending",
+                    "sorting": "done" if (lay.sorting / AUTOMATIC_METRICS_NAME).is_file() else "pending",
+                    "manual_review": "locked" if (lay.review / CURATED_METRICS_NAME).is_file() else "pending",
+                    "bundle_locked": lock_ok,
+                    "bundle_status": lock_state,
+                }
+            )
+        payload = {
+            "project_dir": str(ctx["project_dir"]),
+            "bundle_locked": lock_ok,
+            "bundle_status": lock_state,
+            "bundle_lock_reason": lock_reason,
+            "recordings": rows,
+        }
+        if as_json:
+            typer.echo(json.dumps(payload, indent=2))
+            return
+        state_note = f", status={lock_state}" + (f" ({lock_reason})" if lock_reason and lock_state == "pending_relock" else "")
+        typer.echo(f"EphysFlow Status — {ctx['project_dir']} (bundle_locked={lock_ok}{state_note})")
+        for r in rows:
+            typer.echo(f"  {r['recording_id']}: qc={r['qc']}, sorting={r['sorting']}, review={r['manual_review']}")
+
+    @app.command("report", rich_help_panel=PROJECT_PANEL)
+    def report_cmd(project: Annotated[Path, typer.Argument(help="Project folder.")]) -> None:
+        """Render `summary_report.html` and auto-populated English `methods_draft.md`."""
+        ctx = _resolve_context(project)
+        s_html, m_md = generate_summary_and_methods(ctx["derivatives_dir"])
+        typer.echo(f"Summary HTML : {s_html}")
+        typer.echo(f"Methods Draft: {m_md}")
+
+    @app.command("clean", rich_help_panel=PROJECT_PANEL)
+    def clean_cmd(
+        project: Annotated[Path, typer.Argument(help="Project folder.")],
+        apply: Annotated[bool, typer.Option("--apply", help="Actually delete prepared_wbc caches (dry-run by default).")] = False,
+    ) -> None:
+        """Safely reclaim large `prepared_wbc/` caches ONLY after `bundle_lock.json` is verified."""
+        ctx = _resolve_context(project)
+        deriv: Path = ctx["derivatives_dir"]
+        # Fail closed unless bundle is locked and hashes verify!
+        load_canonical_bundle(deriv, verify_hashes=True)
+        targets = sorted(
+            {
+                p.resolve()
+                for pattern in (
+                    "recordings/*/prepared_wbc",
+                    "recordings/*/sorting/*/*/sorter_work_*",
+                    "recordings/*/sorting/sorter_work_*",
+                )
+                for p in deriv.glob(pattern)
+                if p.is_dir()
+            }
+        )
+        total_bytes = sum(f.stat().st_size for t in targets for f in t.rglob("*") if f.is_file())
+        if not apply:
+            typer.echo(
+                f"[DRY RUN] Verified bundle_lock.json. Reclaimable prepared_wbc / sorter_work cache: "
+                f"{total_bytes / (1024**2):.2f} MiB across {len(targets)} dir(s)."
+            )
+            typer.echo("Pass --apply to remove.")
+            return
+        for t in targets:
+            shutil.rmtree(t)
+        typer.echo(f"Removed {len(targets)} cache dir(s), freed {total_bytes / (1024**2):.2f} MiB.")

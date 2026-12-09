@@ -1,0 +1,779 @@
+"""Excel Experiment Sheet Wizard (`experiment_sheet.xlsx`) with zero-dependency OpenXML fallback.
+
+Eliminates repeating 20+ CLI flags on every invocation by organizing cohort metadata
+into one clean multi-sheet Excel workbook + `project.yaml`:
+- `Recordings`: recording_id, file_path, group, animal_id, wb_input_reference, lfp_input_reference, ...
+- `Hardware`: electrode_type, sorting_mode, sorter_name, spike_reference, spike_reference_scope,
+  tetrode_groups / sorting_groups / reference_groups (explicit — never guessed!)
+- `Events`: recording_id, event_id, event_name, event_time_s (supports `5m`, `05:00`, `300`)
+- `Epochs` (optional): recording_id, epoch_id, phase, start_time, stop_time (`END` auto-snaps to recording duration)
+- `Regions` (optional): recording_id, stream_id, channel_id, region
+- `Geometry` (optional): channel_id, x_um, y_um
+"""
+
+from __future__ import annotations
+
+import datetime as _dt
+import json
+from pathlib import Path
+import re
+from typing import Any
+from xml.etree import ElementTree as ET
+from xml.sax.saxutils import escape as xml_escape
+import zipfile
+
+import numpy as np
+import pandas as pd
+import yaml
+
+from ..config import bundled_config_path
+from ..contracts import validate_analysis_contracts, validate_hardware_sorting_contract
+from ..io import detect_file_format, inspect_recording
+
+_UNIT_RE = re.compile(r"^([+-]?\d+(?:\.\d+)?)\s*(ms|s|sec|secs|m|min|mins|h|hr|hrs)?$", re.IGNORECASE)
+_EXCEL_DATETIME_TAG = "__EXCEL_DATETIME_CELL__:"
+_EXCEL_BUILTIN_DATETIME_FMT_IDS: frozenset[int] = frozenset({14, 15, 16, 17, 18, 19, 20, 21, 22, 45, 46, 47})
+
+
+def parse_flexible_time_spec(value: object, *, duration_s: float | None = None, allow_end: bool = True) -> float:
+    """Convert seconds, `'20m'`, `'20:00'`, or `'END'` into exact seconds.
+
+    Rejects Excel auto-formatted Time/Date cells (`datetime.time` / `datetime.datetime` or
+    OpenXML date/time serial styles) so typing `05:00` in Excel never silently corrupts
+    5 minutes (300 s) into 5 hours (18,000 s) or 0.20833 s!
+    """
+    if isinstance(value, (_dt.time, _dt.datetime)):
+        raise ValueError(
+            f"Excel date/time-formatted cell detected ({value!r}); Excel auto-parses '05:00' as "
+            "05:00:00 (5 hours = 18000 s). Format the cell as Text (e.g. '05:00' or '5m') or enter numeric seconds (300)."
+        )
+    if value is None or (isinstance(value, float) and np.isnan(value)) or pd.isna(value):
+        raise ValueError("Time value is missing")
+    if isinstance(value, (int, float, np.integer, np.floating)):
+        v = float(value)
+        if not np.isfinite(v) or v < 0:
+            raise ValueError(f"Invalid time value: {value!r}")
+        return v
+    text = str(value).strip()
+    if text.startswith(_EXCEL_DATETIME_TAG):
+        raw_desc = text[len(_EXCEL_DATETIME_TAG):]
+        raise ValueError(
+            f"Excel date/time-formatted cell detected ({raw_desc}); Excel auto-parses '05:00' as "
+            "05:00:00 (5 hours = 18000 s) or day-fraction serial (~0.2083). Format the cell as Text "
+            "(e.g. '05:00' or '5m') or enter numeric seconds (300)."
+        )
+    if not text:
+        raise ValueError("Empty time string")
+    if text.upper() in {"END", "AUTO", "EOF"}:
+        if not allow_end:
+            raise ValueError(f"{text!r} is valid only for stop times")
+        if duration_s is None or not np.isfinite(duration_s):
+            raise ValueError(f"Cannot resolve {text!r} without measured duration_s")
+        return float(duration_s)
+    if ":" in text:
+        parts = [float(p) for p in text.split(":")]
+        if len(parts) == 2:
+            return parts[0] * 60.0 + parts[1]
+        if len(parts) == 3:
+            return parts[0] * 3600.0 + parts[1] * 60.0 + parts[2]
+        raise ValueError(f"Invalid MM:SS / HH:MM:SS time: {text!r}")
+    m = _UNIT_RE.match(text)
+    if not m:
+        raise ValueError(f"Cannot parse time {text!r}")
+    num = float(m.group(1))
+    if num < 0:
+        raise ValueError(f"Negative time {text!r} not allowed")
+    unit = (m.group(2) or "s").lower()
+    mult = {"ms": 0.001, "s": 1.0, "sec": 1.0, "secs": 1.0, "m": 60.0, "min": 60.0, "mins": 60.0, "h": 3600.0, "hr": 3600.0, "hrs": 3600.0}[unit]
+    return num * mult
+
+
+def _col_letter(idx0: int) -> str:
+    out = ""
+    n = idx0 + 1
+    while n > 0:
+        n, rem = divmod(n - 1, 26)
+        out = chr(65 + rem) + out
+    return out
+
+
+def _col_index(ref: str) -> int:
+    letters = "".join(ch for ch in ref if ch.isalpha()).upper()
+    idx = 0
+    for ch in letters:
+        idx = idx * 26 + (ord(ch) - 64)
+    return max(0, idx - 1)
+
+
+def write_excel_workbook(path: Path, sheets: dict[str, pd.DataFrame]) -> None:
+    """Write multi-sheet `.xlsx` using openpyxl if available, else zero-dependency stdlib OpenXML."""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        import openpyxl  # noqa: F401
+
+        with pd.ExcelWriter(path, engine="openpyxl") as writer:
+            for name, df in sheets.items():
+                df.to_excel(writer, sheet_name=name, index=False)
+        return
+    except ImportError:
+        pass
+
+    names = list(sheets.keys())
+    with zipfile.ZipFile(path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        overrides = "".join(
+            f'<Override PartName="/xl/worksheets/sheet{i}.xml" '
+            'ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>'
+            for i in range(1, len(names) + 1)
+        )
+        zf.writestr(
+            "[Content_Types].xml",
+            '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+            '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+            '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+            '<Default Extension="xml" ContentType="application/xml"/>'
+            '<Override PartName="/xl/workbook.xml" '
+            'ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>'
+            f"{overrides}</Types>",
+        )
+        zf.writestr(
+            "_rels/.rels",
+            '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+            '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+            '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" '
+            'Target="xl/workbook.xml"/></Relationships>',
+        )
+        wb_sheets = "".join(
+            f'<sheet name="{xml_escape(n)}" sheetId="{i}" r:id="rId{i}"/>'
+            for i, n in enumerate(names, start=1)
+        )
+        zf.writestr(
+            "xl/workbook.xml",
+            '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+            '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" '
+            'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">'
+            f"<sheets>{wb_sheets}</sheets></workbook>",
+        )
+        wb_rels = "".join(
+            f'<Relationship Id="rId{i}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" '
+            f'Target="worksheets/sheet{i}.xml"/>'
+            for i in range(1, len(names) + 1)
+        )
+        zf.writestr(
+            "xl/_rels/workbook.xml.rels",
+            '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+            '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+            f"{wb_rels}</Relationships>",
+        )
+        force_str = {"recording_id", "animal_id", "event_id", "epoch_id", "channel_id"}
+        for i, name in enumerate(names, start=1):
+            df = sheets[name]
+            rows_xml = [
+                '<row r="1">'
+                + "".join(
+                    f'<c r="{_col_letter(ci)}1" t="inlineStr"><is><t>{xml_escape(str(col))}</t></is></c>'
+                    for ci, col in enumerate(df.columns)
+                )
+                + "</row>"
+            ]
+            for ri, row in enumerate(df.itertuples(index=False), start=2):
+                cells = []
+                for ci, (col, val) in enumerate(zip(df.columns, row)):
+                    if val is None or (isinstance(val, float) and np.isnan(val)) or pd.isna(val):
+                        continue
+                    ref = f"{_col_letter(ci)}{ri}"
+                    if (
+                        col not in force_str
+                        and isinstance(val, (int, float, np.integer, np.floating))
+                        and not isinstance(val, bool)
+                        and np.isfinite(float(val))
+                    ):
+                        cells.append(f'<c r="{ref}"><v>{val}</v></c>')
+                    else:
+                        cells.append(f'<c r="{ref}" t="inlineStr"><is><t>{xml_escape(str(val))}</t></is></c>')
+                rows_xml.append(f'<row r="{ri}">{"".join(cells)}</row>')
+            zf.writestr(
+                f"xl/worksheets/sheet{i}.xml",
+                '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+                '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+                f'<sheetData>{"".join(rows_xml)}</sheetData></worksheet>',
+            )
+
+
+def _is_excel_datetime_format_code(code: str) -> bool:
+    s = re.sub(r'"[^"]*"', "", str(code or "")).lower()
+    s = re.sub(r"\[[^\]]*\]", "", s)
+    return bool(re.search(r"(h+:\s*m+|m+:\s*s+|yy+|mm/dd|dd/mm|am/pm)", s))
+
+
+def read_excel_workbook(path: Path) -> dict[str, pd.DataFrame]:
+    """Read all sheets of `.xlsx` preserving string IDs and flagging Excel date/time-formatted cells."""
+    path = Path(path)
+    try:
+        import openpyxl
+
+        raw = pd.read_excel(path, sheet_name=None, dtype=str, keep_default_na=False, engine="openpyxl")
+        # Inspect native cell types via openpyxl so Excel Time/Date cells (e.g. datetime.time(5, 0)
+        # which pandas dtype=str silently stringifies to "05:00:00" = 18000 s!) are flagged explicitly.
+        wb = openpyxl.load_workbook(path, data_only=True, read_only=True)
+        try:
+            for sname, df in raw.items():
+                if sname not in wb.sheetnames or df.empty:
+                    continue
+                ws = wb[sname]
+                for r_idx, row_cells in enumerate(ws.iter_rows(min_row=2, values_only=False)):
+                    if r_idx >= len(df):
+                        break
+                    for c_idx, cell in enumerate(row_cells):
+                        if c_idx >= len(df.columns):
+                            break
+                        v_raw = cell.value
+                        if isinstance(v_raw, (_dt.time, _dt.datetime)) or (
+                            getattr(cell, "is_date", False) and isinstance(v_raw, (int, float))
+                        ):
+                            df.iat[r_idx, c_idx] = f"{_EXCEL_DATETIME_TAG}{v_raw!r}"
+        finally:
+            wb.close()
+        return {k: v.replace("", pd.NA).dropna(how="all").reset_index(drop=True) for k, v in raw.items()}
+    except ImportError:
+        pass
+
+    ns = {"main": "http://schemas.openxmlformats.org/spreadsheetml/2006/main"}
+    rel_ns = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}id"
+    out: dict[str, pd.DataFrame] = {}
+    with zipfile.ZipFile(path, "r") as zf:
+        date_style_idxs: set[int] = set()
+        if "xl/styles.xml" in zf.namelist():
+            try:
+                st_root = ET.fromstring(zf.read("xl/styles.xml"))
+                custom_dt_ids: set[int] = set()
+                for nf in st_root.findall(".//main:numFmts/main:numFmt", ns):
+                    nf_id = int(nf.attrib.get("numFmtId", -1))
+                    if _is_excel_datetime_format_code(nf.attrib.get("formatCode", "")):
+                        custom_dt_ids.add(nf_id)
+                for xf_i, xf in enumerate(st_root.findall(".//main:cellXfs/main:xf", ns)):
+                    nf_id = int(xf.attrib.get("numFmtId", 0))
+                    if nf_id in _EXCEL_BUILTIN_DATETIME_FMT_IDS or nf_id in custom_dt_ids:
+                        date_style_idxs.add(xf_i)
+            except Exception:
+                pass
+        shared: list[str] = []
+        if "xl/sharedStrings.xml" in zf.namelist():
+            root_ss = ET.fromstring(zf.read("xl/sharedStrings.xml"))
+            for si in root_ss.findall("main:si", ns):
+                shared.append("".join(t.text or "" for t in si.findall(".//main:t", ns)))
+        wb = ET.fromstring(zf.read("xl/workbook.xml"))
+        rels = ET.fromstring(zf.read("xl/_rels/workbook.xml.rels"))
+        rmap = {r.attrib["Id"]: r.attrib["Target"] for r in rels}
+        for sh in wb.findall(".//main:sheet", ns):
+            sname = sh.attrib["name"]
+            tgt = rmap[sh.attrib[rel_ns]].lstrip("/")
+            if not tgt.startswith("xl/"):
+                tgt = f"xl/{tgt}"
+            ws = ET.fromstring(zf.read(tgt))
+            parsed: list[dict[int, str]] = []
+            max_c = -1
+            for r_el in ws.findall(".//main:sheetData/main:row", ns):
+                rd: dict[int, str] = {}
+                for c_el in r_el.findall("main:c", ns):
+                    ci = _col_index(c_el.attrib.get("r", "A1"))
+                    max_c = max(max_c, ci)
+                    ct = c_el.attrib.get("t", "")
+                    if ct == "inlineStr":
+                        val = "".join(t.text or "" for t in c_el.findall(".//main:t", ns))
+                    elif ct == "s":
+                        v_el = c_el.find("main:v", ns)
+                        val = shared[int(v_el.text)] if (v_el is not None and v_el.text is not None) else ""
+                    else:
+                        v_el = c_el.find("main:v", ns)
+                        val = v_el.text if (v_el is not None and v_el.text is not None) else ""
+                        s_attr = c_el.attrib.get("s")
+                        if val and ct in {"", "n"} and s_attr is not None:
+                            try:
+                                if int(s_attr) in date_style_idxs:
+                                    val = f"{_EXCEL_DATETIME_TAG}serial={val}"
+                            except ValueError:
+                                pass
+                    rd[ci] = val
+                parsed.append(rd)
+            if not parsed or max_c < 0:
+                out[sname] = pd.DataFrame()
+                continue
+            headers = [parsed[0].get(i, f"col_{i}") for i in range(max_c + 1)]
+            recs = []
+            for rd in parsed[1:]:
+                vals = [rd.get(i) if rd.get(i, "") != "" else pd.NA for i in range(max_c + 1)]
+                if any(pd.notna(v) for v in vals):
+                    recs.append(vals)
+            out[sname] = pd.DataFrame(recs, columns=headers)
+    return out
+
+
+def _parse_group_spec_string(spec: str | None) -> dict[str, list[str]]:
+    """Parse `'TT1=WB01,WB03,WB05,WB07; TT2=WB02,WB04,WB06,WB08'` into a dict."""
+    if not spec or pd.isna(spec) or not str(spec).strip():
+        return {}
+    out: dict[str, list[str]] = {}
+    for item in str(spec).split(";"):
+        chunk = item.strip()
+        if not chunk:
+            continue
+        if "=" not in chunk:
+            raise ValueError(f"Expected GROUP=CH1,CH2,... syntax, got {chunk!r}")
+        gid, members = chunk.split("=", 1)
+        out[gid.strip()] = [m.strip() for m in members.split(",") if m.strip()]
+    return out
+
+
+def init_ephys_project(
+    raw_dir: str | Path,
+    project_dir: str | Path,
+    *,
+    template: str = "evoked-psth",
+    file_glob: str = "*.plx,*.pl2,*.npy,*.bin,*.dat,*.nwb,*.rhd,*.rhs,*.edf,*.rec,*.ncs,*.ns1,*.ns2,*.ns3,*.ns4,*.ns5,*.ns6",
+    sampling_rate_hz: float | None = None,
+    overwrite: bool = False,
+) -> dict[str, Any]:
+    """Scan raw recordings and scaffold `experiment_sheet.xlsx` + `project.yaml`."""
+    src = Path(raw_dir).expanduser().resolve()
+    proj = Path(project_dir).expanduser().resolve()
+    if not src.exists():
+        raise FileNotFoundError(f"Raw data path not found: {src}")
+
+    patterns = [p.strip() for p in file_glob.split(",") if p.strip()]
+    oe_dirs: list[Path] = []
+    files: list[Path] = []
+    if src.is_file():
+        files = [src]
+    else:
+        # Discover Open Ephys dataset folders FIRST (both binary `structure.oebin` and legacy
+        # `*.continuous` folders) so auxiliary files like continuous.dat, sample_numbers.npy, and
+        # timestamps.npy inside an Open Ephys folder are NEVER registered as standalone recordings!
+        oe_candidates: set[Path] = set()
+        for oebin_p in sorted(src.rglob("structure.oebin")):
+            if not oebin_p.is_file():
+                continue
+            # NEVER walk upward above the user-specified `src` directory!
+            cur = oebin_p.parent.resolve()
+            if (
+                cur != src
+                and cur.name.lower().startswith("recording")
+                and cur.parent != cur
+                and cur.parent.name.lower().startswith("experiment")
+                and (cur.parent == src or src in cur.parent.parents)
+            ):
+                cur = cur.parent
+            if (
+                cur != src
+                and cur.name.lower().startswith("experiment")
+                and cur.parent != cur
+                and cur.parent.name.lower().startswith("record node")
+                and (cur.parent == src or src in cur.parent.parents)
+            ):
+                cur = cur.parent
+            if cur != src and cur.name.lower().startswith("record node") and cur.parent != cur:
+                cand = cur.parent
+                if cand == src or src in cand.parents:
+                    cur = cand
+            oe_candidates.add(cur)
+
+        # Legacy Open Ephys folders containing `*.continuous` files
+        for cont_p in sorted(src.rglob("*.continuous")):
+            if cont_p.is_file():
+                c_dir = cont_p.parent.resolve()
+                if not any(c_dir == oe_r or oe_r in c_dir.parents for oe_r in oe_candidates):
+                    oe_candidates.add(c_dir)
+
+        # Deduplicate nested Open Ephys roots (keep outermost root)
+        oe_dirs = sorted(
+            d for d in oe_candidates if not any(other != d and other in d.parents for other in oe_candidates)
+        )
+        oe_dir_set = set(oe_dirs)
+
+        for pat in patterns:
+            for cand_f in sorted(src.rglob(pat)):
+                if not cand_f.is_file():
+                    continue
+                res_f = cand_f.resolve()
+                if any(oe_r in res_f.parents for oe_r in oe_dir_set):
+                    continue
+                files.append(res_f)
+
+    discovered = sorted({*oe_dirs, *(p.resolve() for p in files if p.is_file())})
+    if not discovered:
+        raise ValueError(f"No recordings matching {patterns} or Open Ephys datasets found under {src}")
+
+    # Auto-pair SpikeGLX `<base>.ap.bin` + `<base>.lf.bin` (with sibling `.meta`) into a single recording row!
+    sglx_lfp_by_ap: dict[Path, Path] = {}
+    paired_lf_paths: set[Path] = set()
+    disc_set = set(discovered)
+    for fp_c in discovered:
+        if fp_c.is_file() and fp_c.name.lower().endswith(".ap.bin") and fp_c.with_suffix(".meta").is_file():
+            lf_cand = fp_c.with_name(fp_c.name[:-7] + ".lf.bin").resolve()
+            if lf_cand in disc_set and lf_cand.with_suffix(".meta").is_file():
+                sglx_lfp_by_ap[fp_c] = lf_cand
+                paired_lf_paths.add(lf_cand)
+    files = [fp_c for fp_c in discovered if fp_c not in paired_lf_paths]
+
+    sheet_path = proj / "experiment_sheet.xlsx"
+    proj_yaml = proj / "project.yaml"
+    if (sheet_path.exists() or proj_yaml.exists()) and not overwrite:
+        raise FileExistsError(f"Project already initialized at {proj}; pass overwrite=True to replace.")
+    proj.mkdir(parents=True, exist_ok=True)
+
+    rec_rows: list[dict[str, Any]] = []
+    ev_rows: list[dict[str, Any]] = []
+    ep_rows: list[dict[str, Any]] = []
+    total_cache_gib = 0.0
+
+    stem_counts: dict[str, int] = {}
+    for fp_c in files:
+        stem_counts[fp_c.stem] = stem_counts.get(fp_c.stem, 0) + 1
+    used_rids: set[str] = set()
+
+    for idx, fpath in enumerate(files, start=1):
+        if stem_counts.get(fpath.stem, 0) > 1 and not src.is_file():
+            try:
+                rel_no_ext = fpath.relative_to(src).with_suffix("")
+                base_rid = "__".join(p for p in rel_no_ext.parts if p)
+            except ValueError:
+                base_rid = f"{fpath.parent.name}__{fpath.stem}"
+        else:
+            base_rid = fpath.stem
+        rid = base_rid or f"rec_{idx:03d}"
+        if rid in used_rids:
+            suffix = 2
+            while f"{rid}_{suffix}" in used_rids:
+                suffix += 1
+            rid = f"{rid}_{suffix}"
+        used_rids.add(rid)
+        fmt = detect_file_format(fpath)
+        dur_s = np.nan
+        sf = sampling_rate_hz if sampling_rate_hz is not None else np.nan
+        n_ch = np.nan
+        cache_gib = 0.0
+        try:
+            info = inspect_recording(
+                fpath,
+                recording_id=rid,
+                metadata_row={"sampling_rate_hz": sampling_rate_hz} if sampling_rate_hz else None,
+            )
+            dur_s = round(info.duration_s, 4)
+            sf = info.sampling_rate_hz
+            n_ch = info.n_channels
+            cache_gib = info.estimated_cache_gib
+            total_cache_gib += cache_gib
+        except Exception:
+            pass
+
+        # Leave group & animal_id explicitly UNCONFIRMED/blank so precheck refuses
+        # until the researcher enters the real biological mapping (never guesses!).
+        paired_lf = sglx_lfp_by_ap.get(fpath)
+        rec_row_entry: dict[str, Any] = {
+            "recording_id": rid,
+            "file_path": str(fpath),
+            "file_format": fmt,
+            "sampling_rate_hz": sf,
+            "duration_s": dur_s,
+            "n_channels": n_ch,
+            "group": "UNCONFIRMED_GROUP",
+            "animal_id": "",
+            "wb_input_reference": "unknown",
+            "lfp_input_reference": "unknown",
+            "wbc_stream_id": "",
+            "lfp_stream_id": "",
+            "estimated_cache_gib": cache_gib,
+        }
+        if paired_lf is not None:
+            rec_row_entry["lfp_file_path"] = str(paired_lf)
+            rec_row_entry["lfp_file_format"] = "spikeglx"
+        rec_rows.append(rec_row_entry)
+
+    # Hardware sheet intentionally leaves electrode_type & sorting_mode UNCONFIRMED so Gate 1 is mandatory!
+    hw_df = pd.DataFrame(
+        [
+            {"key": "experimental_design", "value": "UNCONFIRMED_CHOOSE_independent_OR_paired"},
+            {"key": "recording_is_animal", "value": "false"},
+            {"key": "electrode_type", "value": "UNCONFIRMED_CHOOSE_single_microwire_tetrode_silicon_probe_other"},
+            {"key": "sorting_mode", "value": "UNCONFIRMED_CHOOSE_per_channel_tetrode_grouped"},
+            {"key": "sorter_name", "value": "mountainsort5"},
+            {"key": "spike_reference", "value": "none"},
+            {"key": "spike_reference_scope", "value": "sorting_group"},
+            {"key": "tetrode_groups", "value": ""},
+            {"key": "sorting_groups", "value": ""},
+            {"key": "reference_groups", "value": ""},
+            {"key": "sorting_reference_map", "value": ""},
+            {"key": "allow_rereference_nonnative_input", "value": "false"},
+            {"key": "allow_cross_region_reference", "value": "false"},
+        ]
+    )
+
+    sheets = {
+        "Recordings": pd.DataFrame(rec_rows),
+        "Hardware": hw_df,
+        "Events": pd.DataFrame(ev_rows, columns=["recording_id", "event_id", "event_name", "event_time_s"]),
+        "Epochs": pd.DataFrame(ep_rows, columns=["recording_id", "epoch_id", "phase", "start_time", "stop_time"]),
+        "Regions": pd.DataFrame(columns=["recording_id", "stream_id", "channel_id", "region"]),
+        "Geometry": pd.DataFrame(columns=["channel_id", "x_um", "y_um"]),
+    }
+    write_excel_workbook(sheet_path, sheets)
+
+    # Store project-relative locations so copying/moving the project folder keeps every
+    # command scoped to the copy (never silently reading/writing the original project).
+    project_meta = {
+        "project_version": 2,
+        "default_recipe": template,
+        "sheet_path": "experiment_sheet.xlsx",
+        "derivatives_dir": "derivatives",
+        "config_path": "default.yaml",
+        "n_recordings_discovered": len(rec_rows),
+        "total_estimated_cache_gib": round(total_cache_gib, 3),
+    }
+    proj_yaml.write_text(yaml.safe_dump(project_meta, sort_keys=False, allow_unicode=True), encoding="utf-8")
+    return {
+        "project_dir": str(proj),
+        **project_meta,
+        "sheet_path": str(sheet_path),
+        "derivatives_dir": str((proj / "derivatives").resolve()),
+    }
+
+
+def _parse_local_radius_annulus_um(raw: Any) -> list[float]:
+    """Parse Hardware `spike_reference_local_radius_um` into a validated `[inner_um, outer_um]` pair."""
+    vals: list[float] = []
+    if isinstance(raw, (list, tuple)):
+        items = list(raw)
+    else:
+        txt = str(raw or "").strip()
+        if txt.startswith("[") and txt.endswith("]"):
+            try:
+                parsed = json.loads(txt)
+                items = list(parsed) if isinstance(parsed, (list, tuple)) else [txt]
+            except Exception:
+                items = [p.strip() for p in re.split(r"[,;:\s]+", txt.strip("[]()")) if p.strip()]
+        else:
+            # Accept "30, 100", "30:100", "30-100", "30;100"
+            items = [p.strip() for p in re.split(r"[,;:]+|(?<=\d)\s*-\s*(?=\d)", txt.strip("()")) if p.strip()]
+    for it in items:
+        try:
+            v = float(it)
+        except Exception as exc:
+            raise ValueError(
+                f"Hardware 'spike_reference_local_radius_um' must be an annulus pair 'inner_um, outer_um' "
+                f"(e.g. '30, 100'); could not parse {raw!r}."
+            ) from exc
+        if not np.isfinite(v):
+            raise ValueError(f"Hardware 'spike_reference_local_radius_um' contains non-finite value in {raw!r}.")
+        vals.append(v)
+    if len(vals) != 2 or vals[0] < 0.0 or not (vals[0] < vals[1]):
+        raise ValueError(
+            f"Hardware 'spike_reference_local_radius_um' must be a 2-number annulus 'inner_um, outer_um' "
+            f"with 0 <= inner < outer (e.g. '30, 100'); got {raw!r}."
+        )
+    return vals
+
+
+def compile_experiment_sheet(sheet_path: str | Path, metadata_dir: str | Path) -> dict[str, Any]:
+    """Parse & validate `experiment_sheet.xlsx`, emitting canonical CSVs + `hardware_topology.json`."""
+    sp = Path(sheet_path).expanduser().resolve()
+    mdir = Path(metadata_dir).expanduser().resolve()
+    mdir.mkdir(parents=True, exist_ok=True)
+    sheets = read_excel_workbook(sp)
+
+    rec_df = sheets.get("Recordings", pd.DataFrame()).copy()
+    hw_raw = sheets.get("Hardware", pd.DataFrame()).copy()
+    ev_df = sheets.get("Events", pd.DataFrame()).copy()
+    ep_df = sheets.get("Epochs", pd.DataFrame()).copy()
+    reg_df = sheets.get("Regions", pd.DataFrame()).copy()
+    geom_df = sheets.get("Geometry", pd.DataFrame()).copy()
+
+    hw_map = (
+        dict(zip(hw_raw["key"].astype(str).str.strip(), hw_raw["value"].fillna("").astype(str).str.strip()))
+        if not hw_raw.empty and {"key", "value"} <= set(hw_raw.columns)
+        else {}
+    )
+    design = hw_map.get("experimental_design", "").lower()
+    rec_is_animal = hw_map.get("recording_is_animal", "false").lower() in {"true", "1", "yes"}
+    hardware_cfg: dict[str, Any] = {
+        "experimental_design": design,
+        "recording_is_animal": rec_is_animal,
+        "electrode_type": hw_map.get("electrode_type", "").lower(),
+        "sorting_mode": hw_map.get("sorting_mode", "").lower(),
+        "sorter_name": hw_map.get("sorter_name", "mountainsort5").lower(),
+        "spike_reference": hw_map.get("spike_reference", "none").lower(),
+        "spike_reference_scope": hw_map.get("spike_reference_scope", "sorting_group").lower(),
+        "tetrode_groups": _parse_group_spec_string(hw_map.get("tetrode_groups")),
+        "sorting_groups": _parse_group_spec_string(hw_map.get("sorting_groups")),
+        "reference_groups": _parse_group_spec_string(hw_map.get("reference_groups")),
+        "sorting_reference_map": {
+            k: v[0] for k, v in _parse_group_spec_string(hw_map.get("sorting_reference_map")).items() if v
+        },
+        "allow_rereference_nonnative_input": hw_map.get("allow_rereference_nonnative_input", "false").lower() in {"true", "1", "yes"},
+        "allow_cross_region_reference": hw_map.get("allow_cross_region_reference", "false").lower() in {"true", "1", "yes"},
+        "allow_irregular_tetrode_groups": hw_map.get("allow_irregular_tetrode_groups", "false").lower() in {"true", "1", "yes"},
+        "allow_overlapping_reference_groups": hw_map.get("allow_overlapping_reference_groups", "false").lower() in {"true", "1", "yes"},
+    }
+    if hw_map.get("spike_reference_local_radius_um"):
+        hardware_cfg["spike_reference_local_radius_um"] = _parse_local_radius_annulus_um(
+            hw_map["spike_reference_local_radius_um"]
+        )
+    if hw_map.get("spike_reference_insufficient_neighbor_policy"):
+        hardware_cfg["spike_reference_insufficient_neighbor_policy"] = hw_map["spike_reference_insufficient_neighbor_policy"].lower()
+    if hw_map.get("lfp_rereference_mode"):
+        hardware_cfg["lfp_rereference_mode"] = hw_map["lfp_rereference_mode"].lower()
+    if hw_map.get("enable_channel_mua"):
+        hardware_cfg["enable_channel_mua"] = hw_map["enable_channel_mua"].lower() in {"true", "1", "yes"}
+
+    has_geom = not geom_df.empty and {"channel_id", "x_um", "y_um"} <= set(geom_df.columns)
+    hw_errors = validate_hardware_sorting_contract(
+        electrode_type=hardware_cfg["electrode_type"],
+        sorting_mode=hardware_cfg["sorting_mode"],
+        sorter_name=hardware_cfg["sorter_name"],
+        tetrode_groups=hardware_cfg["tetrode_groups"],
+        sorting_groups=hardware_cfg["sorting_groups"],
+        spike_reference=hardware_cfg["spike_reference"],
+        spike_reference_scope=hardware_cfg["spike_reference_scope"],
+        spike_reference_local_radius_um=hardware_cfg.get("spike_reference_local_radius_um"),
+        reference_groups=hardware_cfg["reference_groups"],
+        sorting_reference_map=hardware_cfg["sorting_reference_map"],
+        has_real_geometry=has_geom,
+        allow_irregular_tetrode_groups=hardware_cfg["allow_irregular_tetrode_groups"],
+        allow_overlapping_reference_groups=hardware_cfg["allow_overlapping_reference_groups"],
+    )
+    if hw_errors:
+        raise ValueError("Hardware contract errors in experiment_sheet.xlsx: " + "; ".join(e["message"] for e in hw_errors))
+
+    # Resolve relative raw-file paths first so headerless .bin/.dat/.npy duration_s can be computed before Epochs END!
+    for pcol in ("file_path", "wbc_file_path", "lfp_file_path"):
+        if pcol in rec_df.columns:
+            resolved_paths: list[str] = []
+            for v in rec_df[pcol].tolist():
+                if v is None or (isinstance(v, float) and np.isnan(v)) or pd.isna(v) or not str(v).strip():
+                    resolved_paths.append("")
+                else:
+                    cand_p = Path(str(v).strip()).expanduser()
+                    if not cand_p.is_absolute():
+                        cand_p = (sp.parent / cand_p).resolve()
+                    else:
+                        cand_p = cand_p.resolve()
+                    resolved_paths.append(str(cand_p))
+            rec_df[pcol] = resolved_paths
+
+    # Resolve flexible time strings in Events and Epochs (auto-computing duration_s for headerless .bin/.dat/.npy!)
+    dur_by_rec: dict[str, float] = {}
+    if not rec_df.empty and "recording_id" in rec_df.columns:
+        for idx_r, row_s in rec_df.iterrows():
+            rid_s = str(row_s.get("recording_id", "")).strip()
+            d = pd.to_numeric(row_s.get("duration_s", np.nan), errors="coerce")
+            if np.isfinite(d) and float(d) > 0.0:
+                dur_by_rec[rid_s] = float(d)
+                continue
+            fp_raw = str(row_s.get("wbc_file_path") or row_s.get("file_path") or "").strip()
+            fs_v = pd.to_numeric(row_s.get("wbc_sampling_rate_hz", row_s.get("sampling_rate_hz", np.nan)), errors="coerce")
+            if fp_raw and np.isfinite(fs_v) and float(fs_v) > 0.0:
+                fp_obj = Path(fp_raw)
+                if fp_obj.is_file():
+                    suf = fp_obj.suffix.lower()
+                    inferred_dur: float | None = None
+                    if suf == ".npy":
+                        try:
+                            arr_mm = np.load(fp_obj, mmap_mode="r")
+                            inferred_dur = float(arr_mm.shape[0]) / float(fs_v)
+                        except Exception:
+                            inferred_dur = None
+                    elif suf in {".bin", ".dat", ".raw"}:
+                        nch_v = pd.to_numeric(
+                            row_s.get("num_channels", row_s.get("n_channels", np.nan)), errors="coerce"
+                        )
+                        dt_s = str(row_s.get("dtype") or "").strip()
+                        if np.isfinite(nch_v) and int(nch_v) > 0 and dt_s:
+                            try:
+                                itemsize = int(np.dtype(dt_s).itemsize)
+                                frame_b = int(nch_v) * itemsize
+                                fsize = int(fp_obj.stat().st_size)
+                                if frame_b > 0 and fsize > 0 and (fsize % frame_b) == 0:
+                                    inferred_dur = float(fsize // frame_b) / float(fs_v)
+                            except Exception:
+                                inferred_dur = None
+                    if inferred_dur is not None and np.isfinite(inferred_dur) and inferred_dur > 0.0:
+                        dur_by_rec[rid_s] = inferred_dur
+                        if "duration_s" in rec_df.columns:
+                            rec_df.at[idx_r, "duration_s"] = round(inferred_dur, 4)
+
+    if not ev_df.empty and "event_time_s" in ev_df.columns:
+        ev_df["event_time_s"] = [
+            parse_flexible_time_spec(v, allow_end=False) for v in ev_df["event_time_s"].tolist()
+        ]
+
+    ep_compiled = pd.DataFrame()
+    if not ep_df.empty:
+        s_col = "start_time" if "start_time" in ep_df.columns else "start_s"
+        e_col = "stop_time" if "stop_time" in ep_df.columns else "stop_s"
+        ep_rows = []
+        for row in ep_df.itertuples(index=False):
+            rid = str(row.recording_id).strip()
+            dur = dur_by_rec.get(rid)
+            ep_rows.append(
+                {
+                    "recording_id": rid,
+                    "epoch_id": str(getattr(row, "epoch_id", "")).strip() or f"ep_{len(ep_rows) + 1:03d}",
+                    "phase": str(row.phase).strip(),
+                    "start_s": parse_flexible_time_spec(getattr(row, s_col), duration_s=dur, allow_end=False),
+                    "stop_s": parse_flexible_time_spec(getattr(row, e_col), duration_s=dur, allow_end=True),
+                }
+            )
+        ep_compiled = pd.DataFrame(ep_rows)
+
+    # Normalize stream ID / name columns so Excel numeric cells (0, 1) mixed with blanks
+    # are written as clean strings ("0", "1", ""), never float-coerced ("0.0", "1.0").
+    for col in ("wbc_stream_id", "lfp_stream_id", "stream_id", "wbc_stream_name", "lfp_stream_name", "stream_name"):
+        if col in rec_df.columns:
+            norm_vals = []
+            for v in rec_df[col].tolist():
+                if v is None or (isinstance(v, float) and np.isnan(v)) or pd.isna(v):
+                    norm_vals.append("")
+                elif isinstance(v, (int, np.integer)):
+                    norm_vals.append(str(int(v)))
+                elif isinstance(v, (float, np.floating)) and float(v).is_integer():
+                    norm_vals.append(str(int(v)))
+                else:
+                    s = str(v).strip()
+                    if col.endswith("_stream_id") and s.endswith(".0") and s[:-2].lstrip("-").isdigit():
+                        s = s[:-2]
+                    norm_vals.append(s)
+            rec_df[col] = norm_vals
+
+    rec_val, ev_val, issues_df, report = validate_analysis_contracts(
+        rec_df,
+        ev_df if not ev_df.empty else None,
+        experimental_design=design,
+        recording_is_animal=rec_is_animal,
+        epochs=ep_compiled if not ep_compiled.empty else None,
+        require_source_files=True,
+        base_dir=sp.parent,
+    )
+    if not report["valid"]:
+        raise ValueError("Metadata contract errors in experiment_sheet.xlsx: " + "; ".join(issues_df["message"].tolist()))
+
+    rec_val.to_csv(mdir / "recordings.csv", index=False)
+    # Remove stale optional metadata CSVs whenever their corresponding Excel sheet is cleared!
+    for df_opt, fname in (
+        (ev_val, "events.csv"),
+        (ep_compiled, "epochs.csv"),
+        (reg_df, "regions.csv"),
+        (geom_df if has_geom else pd.DataFrame(), "geometry.csv"),
+    ):
+        target_p = mdir / fname
+        if not df_opt.empty:
+            df_opt.to_csv(target_p, index=False)
+        elif target_p.exists():
+            target_p.unlink()
+    (mdir / "hardware_topology.json").write_text(json.dumps(hardware_cfg, indent=2) + "\n", encoding="utf-8")
+
+    return {
+        "n_recordings": len(rec_val),
+        "n_animals": report["n_animals"],
+        "n_events": len(ev_val),
+        "n_epochs": len(ep_compiled),
+        "hardware": hardware_cfg,
+    }

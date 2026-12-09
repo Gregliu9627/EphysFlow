@@ -1,0 +1,126 @@
+# Default configuration for EphysFlow v2.0.0 (in-vivo electrophysiology)
+project:
+  random_seed: 1729
+  minimum_n_for_test: 6
+  extra: {}
+
+qc:
+  profile: standard  # standard | conservative
+  chunk_duration_sec: 10.0
+  # DC-removed RMS ratios (conservative mode)
+  min_rms_ratio: 0.2
+  max_rms_ratio: 5.0
+  # Stationary baseline robust MAD ratios (applied in standard mode when n_channels >= 4)
+  standard_min_robust_rms_ratio: 0.05
+  standard_max_robust_rms_ratio: 12.0
+  max_audit_channels: 32
+  dead_rms_absolute: null  # optional absolute threshold in native units
+  wbc_max_stuck_sample_fraction: 0.10
+  lfp_max_stuck_sample_fraction: 0.10
+  # Closed-loop bad-channel demotion (prevents one unstable contact from blanking shared time)
+  closed_loop_max_local_bad_fraction: 0.05
+  closed_loop_max_noise_drift_fraction: 0.25
+  # Band-aware artifact detection: prevents high-SNR single-unit spikes (0.5-1.5 ms)
+  # from triggering contact-local masks on clean WBC contacts.
+  wbc_artifact_z: 10.0
+  wbc_artifact_min_duration_ms: 3.0
+  wbc_artifact_merge_gap_ms: 50.0
+  wbc_shared_min_channels: 2
+  wbc_shared_min_fraction: 0.25
+  lfp_artifact_z: 7.0
+  lfp_artifact_min_duration_ms: 5.0
+  lfp_artifact_merge_gap_ms: 100.0
+  lfp_shared_min_channels: 2
+  lfp_shared_min_fraction: 0.25
+  mask_padding_sec: 0.5
+  line_noise_freqs_hz: [50.0, 60.0]
+
+drift_audit:
+  bin_duration_sec: 60.0
+  amplitude_drop_warn_fraction: 0.14
+  noise_drift_warn_fraction: 0.25
+  max_channels: 32
+
+filtering:
+  spike_low_hz: 300.0
+  spike_high_hz: 6000.0
+  spike_filter_type: butter
+  spike_filter_order: 4
+  waveform_low_hz: 300.0
+  waveform_high_hz: 6000.0
+  waveform_filter_type: butter
+  waveform_filter_order: 4
+  mua_low_hz: 300.0
+  mua_high_hz: 6000.0
+  mua_threshold_mad_k: 4.5
+  mua_edge_guard_ms: 10.0
+
+sorting:
+  primary_sorter: mountainsort5  # mountainsort5 | kilosort4
+  detect_threshold: 5.5
+  npca_per_channel: 3
+  boundary_exclusion_ms: 20.0
+  silence_taper_ms: 3.0  # cosine taper on continuous-axis masked spans (protects Kilosort4 drift & HPF)
+  censored_period_ms: 0.5  # Hill et al. (2011) sorter dead-time subtracted from refractory window
+  enable_channel_mua: true  # extract channel-level MUA fallback stream on usable contacts
+  kilosort4_do_car: false  # ALWAYS false; referencing is explicit in ephysflow.reference
+  kilosort4_do_correction: true
+  kilosort4_torch_device: auto
+
+events:
+  min_bin_valid_fraction: 0.20
+  min_bin_valid_sec: 0.005
+  epoch_min_valid_fraction: 0.25
+
+curation:
+  min_spikes: 50
+  isi_threshold_ms: 2.0
+  presence_bin_sec: 60.0
+  strict_min_snr: 3.0
+  strict_max_isi_violation_ratio: 0.01
+  strict_min_presence_ratio: 0.5
+  strict_max_amplitude_cutoff: 0.1
+  strict_min_isolation_distance: 20.0
+  strict_max_l_ratio: 0.2
+  usable_min_presence_ratio: 0.5
+  usable_max_isi_violation_fraction: 0.1
+  retained_tiers: [strict_sua, usable_responsive]
+  max_isolation_channels: 8
+
+lfp:
+  rereference_mode: "none"  # "none" | "car" | "cmr" | "bipolar_adjacent" | "local_laplacian_1d"
+  persist_decimated_trace: true
+  psd_method: "welch"  # "welch" | "multitaper"
+  notch_mode: "off"  # "off" | "on" | "auto"
+  mains_freq_hz: null  # optional explicit mains frequency (e.g. 50.0 or 60.0); auto-detected when null
+  notch_q: 30.0
+  notch_min_settle_factor: 3.0
+  welch_nperseg_sec: 2.0
+  dpss_window_sec: 6.0
+  dpss_step_sec: 1.0
+  dpss_nw: 3.0
+  dpss_ktap: 5
+  edge_trim_sec: 2.0
+  phase_evoked_filter_cycles: 3.0
+  pre_onset_phase_band_hz: [4.0, 8.0]
+  enable_state_windows: true
+  state_window_sec: 10.0
+  state_step_sec: 5.0
+  enable_epoch_spectra: true
+  enable_spike_field_ppc: true
+  spike_field_min_spikes: 10
+  max_coupling_channels: 128
+  band_presets:
+    rodent_hippocampal:
+      delta_1_4: [1.0, 4.0]
+      theta_6_10: [6.0, 10.0]
+      beta_12_30: [12.0, 30.0]
+      low_gamma_30_55: [30.0, 55.0]
+      high_gamma_65_100: [65.0, 100.0]
+  bands:
+    delta_1_4: [1.0, 4.0]
+    theta_4_8: [4.0, 8.0]
+    alpha_8_12: [8.0, 12.0]
+    beta_12_30: [12.0, 30.0]
+    low_gamma_30_45: [30.0, 45.0]
+    high_gamma_55_90: [55.0, 90.0]
