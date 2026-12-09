@@ -17,7 +17,7 @@ from ..paths import bundle_lock_path, list_recording_ids
 from ..provenance import full_sha256, read_run_manifest, stale_manifest_inputs
 
 _CSS = """
-body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", sans-serif;
+body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
        background:#f8fafc; color:#0f172a; margin:0; padding:26px 34px; line-height:1.55; }
 .wrap { max-width:1200px; margin:0 auto; }
 h1 { font-size:23px; margin:0 0 6px 0; }
@@ -113,19 +113,19 @@ def generate_qc_report_html(derivatives: str | Path, *, output_path: str | Path 
         )
 
     html = f"""<!DOCTYPE html>
-<html lang="zh-CN"><head><meta charset="utf-8"/><title>EphysFlow 预检质控报告</title><style>{_CSS}</style></head>
+<html lang="en"><head><meta charset="utf-8"/><title>EphysFlow Pre-Sorting QC Report</title><style>{_CSS}</style></head>
 <body><div class="wrap">
-<h1>EphysFlow 上游质控、工频与漂移预检报告 (v{escape(__version__)})</h1>
-<div class="sub">目录：{escape(str(root))} · 在启动 Spike Sorting 前核对可用通道、闭环降级、工频干扰与长时程漂移状态</div>
+<h1>EphysFlow Upstream QC, Line-Noise &amp; Drift Precheck Report (v{escape(__version__)})</h1>
+<div class="sub">Directory: {escape(str(root))} · Verify usable channels, closed-loop bad-channel demotion, mains interference, and long-horizon drift before spike sorting</div>
 <div class="cards">
-  <div class="card"><div class="k">记录数</div><div class="v">{len(rec_ids)}</div></div>
-  <div class="card"><div class="k">闭环降级坏通道</div><div class="v">{total_demoted}</div></div>
-  <div class="card"><div class="k">工频干扰预警</div><div class="v">{n_mains_warn}</div></div>
-  <div class="card"><div class="k">幅值/底噪漂移预警</div><div class="v">{n_drift_warn}</div></div>
+  <div class="card"><div class="k">Recordings</div><div class="v">{len(rec_ids)}</div></div>
+  <div class="card"><div class="k">Demoted Bad Channels</div><div class="v">{total_demoted}</div></div>
+  <div class="card"><div class="k">Line-Noise Warnings</div><div class="v">{n_mains_warn}</div></div>
+  <div class="card"><div class="k">Drift Warnings</div><div class="v">{n_drift_warn}</div></div>
 </div>
-<h2>各记录预检总览</h2>
-<table><thead><tr><th>记录 ID</th><th>时长</th><th>有效/总通道</th><th>闭环降级</th><th>共享伪迹占比</th><th>工频诊断</th><th>长时程漂移</th></tr></thead>
-<tbody>{"".join(rows_html) or '<tr><td colspan="7">暂无记录</td></tr>'}</tbody></table>
+<h2>Per-Recording Precheck Overview</h2>
+<table><thead><tr><th>Recording ID</th><th>Duration</th><th>Usable / Total Ch</th><th>Closed-Loop Demoted</th><th>Shared Artifact %</th><th>Mains Diagnosis</th><th>Long-Horizon Drift</th></tr></thead>
+<tbody>{"".join(rows_html) or '<tr><td colspan="7">No recordings found</td></tr>'}</tbody></table>
 </div></body></html>
 """
     out.write_text(html, encoding="utf-8")
@@ -317,7 +317,7 @@ All downstream analyses consumed the hash-locked `CanonicalEphysBundle` through 
     methods_path.write_text(methods_text, encoding="utf-8")
 
     rec_badge = _badge("LOCKED", "ok") if lock_ok else (
-        _badge("PENDING RE-LOCK / 待重新锁包", "warn") if lock_state == "pending_relock" else _badge("UNLOCKED", "muted")
+        _badge("PENDING RE-LOCK", "warn") if lock_state == "pending_relock" else _badge("UNLOCKED", "muted")
     )
     rec_rows = "".join(
         f"<tr><td><b>{escape(rid)}</b></td><td>{float(info.get('duration_s', 0))/60.0:.1f} min</td>"
@@ -327,46 +327,47 @@ All downstream analyses consumed the hash-locked `CanonicalEphysBundle` through 
         for rid, info in recs.items()
     )
     recipe_rows_list = [
-        f"<tr><td><b>{escape(rn)}</b></td><td>{_badge('COMPLETED', 'ok')}</td><td>SHA-256 匹配当前 bundle_lock.json</td></tr>"
+        f"<tr><td><b>{escape(rn)}</b></td><td>{_badge('COMPLETED', 'ok')}</td><td>SHA-256 matches current bundle_lock.json</td></tr>"
         for rn in recipe_names
     ] + [
-        f"<tr><td><b>{escape(sr['recipe'])}</b></td><td>{_badge('PENDING RE-RUN / 待重跑', 'warn')}</td><td>{escape(sr['reason'])}</td></tr>"
+        f"<tr><td><b>{escape(sr['recipe'])}</b></td><td>{_badge('PENDING RE-RUN', 'warn')}</td><td>{escape(sr['reason'])}</td></tr>"
         for sr in stale_recipes
     ]
     stale_card_html = (
-        f'  <div class="card"><div class="k">待重跑过期配方</div><div class="v">{len(stale_recipes)}</div></div>\n'
+        f'  <div class="card"><div class="k">Stale Recipes Pending Re-Run</div><div class="v">{len(stale_recipes)}</div></div>\n'
         if stale_recipes
         else ""
     )
 
     sub_animal_banner_html = (
         '<div class="card" style="border-left:4px solid #d97706; background:#fffbeb; margin:14px 0;">'
-        '<b>⚠ 伪重复慎重解读提示 (Sub-Animal Statistical Unit Caution)</b><br/>'
-        f'检测到亚动物层级（神经元/通道/记录级）探索性统计结果表：<code>{escape(", ".join(sub_animal_caution_sources[:10]))}</code>。'
-        '同一动物内的多个神经元或通道观测并非统计学独立（存在潜在伪重复风险），此类 p/q 值仅供探索性灵敏度参考，发表与结论请务必结合动物级统计共同审慎解读。'
+        '<b>⚠ Sub-Animal Statistical Unit Caution (Pseudoreplication Risk)</b><br/>'
+        f'Exploratory sub-animal (unit/channel/recording-level) inferential tables were detected: <code>{escape(", ".join(sub_animal_caution_sources[:10]))}</code>. '
+        'Multiple units or channels recorded from the same animal are statistically non-independent. '
+        'Interpret sub-animal p/q values cautiously as exploratory sensitivity analyses alongside primary animal-level statistics.'
         '</div>\n'
         if sub_animal_caution_sources
         else ""
     )
 
     html = f"""<!DOCTYPE html>
-<html lang="zh-CN"><head><meta charset="utf-8"/><title>EphysFlow 结题总览报告</title><style>{_CSS}</style></head>
+<html lang="en"><head><meta charset="utf-8"/><title>EphysFlow Study Summary Report</title><style>{_CSS}</style></head>
 <body><div class="wrap">
-<h1>EphysFlow 科研分析结题报告 (v{escape(__version__)})</h1>
-<div class="sub">实验设计：{escape(str(lock.get('experimental_design', '?')))} · 电极：{escape(str(lock.get('electrode_type', '?')))} · 分选模式：{escape(str(lock.get('sorting_mode', '?')))} ({escape(str(lock.get('sorter', '?')))})</div>
+<h1>EphysFlow Analysis Summary Report (v{escape(__version__)})</h1>
+<div class="sub">Design: {escape(str(lock.get('experimental_design', '?')))} · Electrode: {escape(str(lock.get('electrode_type', '?')))} · Sorting Mode: {escape(str(lock.get('sorting_mode', '?')))} ({escape(str(lock.get('sorter', '?')))})</div>
 {sub_animal_banner_html}<div class="cards">
-  <div class="card"><div class="k">锁定记录数</div><div class="v">{len(recs)}</div></div>
-  <div class="card"><div class="k">人工审核通过 SUA</div><div class="v">{total_units}</div></div>
-  <div class="card"><div class="k">已完成下游配方</div><div class="v">{len(recipe_names)}</div></div>
-{stale_card_html}  <div class="card"><div class="k">数据包状态</div><div class="v">{'LOCKED' if lock_ok else ('PENDING RE-LOCK / 待重新锁包' if lock_state == 'pending_relock' else 'UNLOCKED')}</div></div>
+  <div class="card"><div class="k">Locked Recordings</div><div class="v">{len(recs)}</div></div>
+  <div class="card"><div class="k">Curated SUA Units</div><div class="v">{total_units}</div></div>
+  <div class="card"><div class="k">Completed Recipes</div><div class="v">{len(recipe_names)}</div></div>
+{stale_card_html}  <div class="card"><div class="k">Bundle Status</div><div class="v">{'LOCKED' if lock_ok else ('PENDING RE-LOCK' if lock_state == 'pending_relock' else 'UNLOCKED')}</div></div>
 </div>
-<h2>1. 锁定队列总览 (CanonicalEphysBundle)</h2>
-<table><thead><tr><th>记录 ID</th><th>时长</th><th>有效通道</th><th>审核通过 SUA</th><th>SHA-256 锁定</th></tr></thead>
-<tbody>{rec_rows or '<tr><td colspan="5">尚未锁定 bundle_lock.json</td></tr>'}</tbody></table>
-<h2>2. 标准下游配方状态 (Standard Downstream Recipes)</h2>
-<table><thead><tr><th>配方名称</th><th>新鲜度状态</th><th>数据包哈希核验</th></tr></thead>
-<tbody>{"".join(recipe_rows_list) or '<tr><td colspan="3">尚未运行标准下游配方</td></tr>'}</tbody></table>
-<h2>3. 自动生成英文 Methods 草稿</h2>
+<h2>1. Locked Cohort Overview (CanonicalEphysBundle)</h2>
+<table><thead><tr><th>Recording ID</th><th>Duration</th><th>Usable Channels</th><th>Curated SUA</th><th>SHA-256 Lock</th></tr></thead>
+<tbody>{rec_rows or '<tr><td colspan="5">bundle_lock.json is not locked yet</td></tr>'}</tbody></table>
+<h2>2. Standard Downstream Recipes</h2>
+<table><thead><tr><th>Recipe</th><th>Freshness Status</th><th>Bundle Hash Verification</th></tr></thead>
+<tbody>{"".join(recipe_rows_list) or '<tr><td colspan="3">No standard downstream recipes completed yet</td></tr>'}</tbody></table>
+<h2>3. Auto-Generated Methods Draft</h2>
 <pre>{escape(methods_text)}</pre>
 </div></body></html>
 """

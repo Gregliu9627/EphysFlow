@@ -1198,7 +1198,7 @@ def register_project_commands(app: typer.Typer) -> None:
         )
         if str(inference_level).strip().lower() != "animal":
             typer.secho(
-                "[CAUTION / 伪重复提示] Sub-animal statistical tables were retained alongside primary outputs. "
+                "[CAUTION: Pseudoreplication Risk] Sub-animal statistical tables were retained alongside primary outputs. "
                 "Observations from the same animal are non-independent — interpret p/q values cautiously alongside animal-level results.",
                 fg=typer.colors.YELLOW,
             )

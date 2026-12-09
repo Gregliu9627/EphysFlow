@@ -213,8 +213,9 @@ def export_unit_review(
             }
         )
         cards_html.append(
-            '<div class="card empty-card"><h3>零候选单元确认 (Zero-Candidate Cohort)</h3>'
-            f'<p>记录 <b>{escape(rec_id_resolved or "(current)")}</b> 当前无自动筛选通过的 SUA 候选单元。请填写审核人姓名并点击下方导出按钮确认空集。</p></div>'
+            '<div class="card empty-card"><h3>Zero-Candidate Cohort Confirmation</h3>'
+            f'<p>Recording <b>{escape(rec_id_resolved or "(current)")}</b> has 0 automatically screened SUA candidate units. '
+            'Enter Reviewer name and click Export below to confirm the empty cohort.</p></div>'
         )
     else:
         for row in candidates.itertuples(index=False):
@@ -268,21 +269,21 @@ def export_unit_review(
                 f'<div class="wf">{svg}</div>'
                 + (f'<div class="isi">{isi_svg}</div>' if isi_svg else "")
                 + f'<div class="meta">SNR={snr_v:.2f} · ISI&lt;2ms={isi_v*100:.2f}% · Pres={pres_v:.2f} · N={int(n_sp)}</div>'
-                f'<input class="note-input" type="text" placeholder="备注 note (可选)..." '
+                f'<input class="note-input" type="text" placeholder="Optional note..." '
                 f'onclick="event.stopPropagation()" oninput="updateNote(this, this.closest(\'.card\').dataset.uk)"/>'
-                f'<div class="state">RETAIN (点击切换为 EXCLUDED)</div>'
+                f'<div class="state">RETAIN (Click to toggle EXCLUDED)</div>'
                 f"</div>"
             )
 
     download_fname = f"{rec_id_resolved}__curation_overrides.csv" if rec_id_resolved else "curation_overrides.csv"
     storage_key = f"ephysflow_review_v2::{rec_id_resolved}::{quality_sha[:16]}::{policy_sha[:16]}"
     html = f"""<!DOCTYPE html>
-<html lang="zh-CN">
+<html lang="en">
 <head>
 <meta charset="utf-8"/>
-<title>EphysFlow 人工 SUA 波形审核</title>
+<title>EphysFlow Manual SUA Waveform Curation</title>
 <style>
-body {{ font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", sans-serif; background:#f8fafc; color:#0f172a; margin:0; padding:24px; }}
+body {{ font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background:#f8fafc; color:#0f172a; margin:0; padding:24px; }}
 .bar {{ display:flex; gap:10px; align-items:center; flex-wrap:wrap; background:#fff; border:1px solid #e2e8f0; border-radius:10px; padding:14px 16px; margin-bottom:14px; position:sticky; top:8px; z-index:10; }}
 .filters {{ display:flex; gap:8px; flex-wrap:wrap; margin-bottom:16px; }}
 .fbtn {{ padding:5px 12px; border:1px solid #cbd5e1; border-radius:999px; background:#fff; color:#334155; font-size:12.5px; font-weight:600; cursor:pointer; }}
@@ -304,12 +305,12 @@ button.secondary {{ background:#64748b; }}
 </style>
 </head>
 <body>
-<h1>EphysFlow 人工 SUA 波形审核 (Mandatory Human Curation)</h1>
-<p style="color:#475569;font-size:13.5px;">默认全部候选单元为 <b>retain</b>；点击异常波形卡片切换为 <b>excluded</b>。本地浏览器自动保存草稿 (<code>localStorage</code>)；审完后输入审核人姓名，导出 <code>{escape(download_fname)}</code> 并运行 <code>ephys resume</code>。</p>
+<h1>EphysFlow Manual SUA Waveform Curation</h1>
+<p style="color:#475569;font-size:13.5px;">All candidate units default to <b>retain</b>; click any artifactual/noise unit card to toggle to <b>excluded</b>. Progress autosaves locally in your browser (<code>localStorage</code>). When finished, enter your Reviewer name, export <code>{escape(download_fname)}</code>, and run <code>ephys resume</code>.</p>
 <div class="bar">
-  <label>审核人 (Reviewer): <input id="reviewer" placeholder="必填，如 Liuxd" oninput="saveDraft()"/></label>
-  <button onclick="exportCsv()">导出 {escape(download_fname)}</button>
-  <button class="secondary" onclick="clearDraft()">清除本地草稿 (Clear Draft)</button>
+  <label>Reviewer: <input id="reviewer" placeholder="Required, e.g. J. Smith" oninput="saveDraft()"/></label>
+  <button onclick="exportCsv()">Export {escape(download_fname)}</button>
+  <button class="secondary" onclick="clearDraft()">Clear Local Draft</button>
   <span id="counts" style="font-size:13px;color:#334155;"></span>
 </div>
 <div class="filters">
@@ -354,7 +355,7 @@ function loadDraft() {{
       if (el) {{
         el.classList.toggle('excluded', row.decision === 'excluded');
         el.classList.toggle('retain', row.decision === 'retain');
-        el.querySelector('.state').textContent = row.decision === 'retain' ? 'RETAIN (点击切换为 EXCLUDED)' : 'EXCLUDED (点击恢复 RETAIN)';
+        el.querySelector('.state').textContent = row.decision === 'retain' ? 'RETAIN (Click to toggle EXCLUDED)' : 'EXCLUDED (Click to restore RETAIN)';
         const inp = el.querySelector('.note-input');
         if (inp) inp.value = row.note || '';
       }}
@@ -370,7 +371,7 @@ function updateCounts() {{
   const e = ROWS.filter(x => x.decision === 'excluded').length;
   const c = ROWS.filter(x => x.decision === 'confirm_empty').length;
   const hi = ROWS.filter(x => x.high_isi).length;
-  document.getElementById('counts').textContent = `总计: ${{ROWS.length}} | retain: ${{r}} | excluded: ${{e}} | High ISI: ${{hi}}` + (c ? ` | confirm_empty: ${{c}}` : '');
+  document.getElementById('counts').textContent = `Total: ${{ROWS.length}} | retain: ${{r}} | excluded: ${{e}} | High ISI: ${{hi}}` + (c ? ` | confirm_empty: ${{c}}` : '');
 }}
 function applyFilter(mode, btn) {{
   ACTIVE_FILTER = mode;
@@ -399,14 +400,14 @@ function toggleCard(el) {{
   item.decision = item.decision === 'retain' ? 'excluded' : 'retain';
   el.classList.toggle('excluded', item.decision === 'excluded');
   el.classList.toggle('retain', item.decision === 'retain');
-  el.querySelector('.state').textContent = item.decision === 'retain' ? 'RETAIN (点击切换为 EXCLUDED)' : 'EXCLUDED (点击恢复 RETAIN)';
+  el.querySelector('.state').textContent = item.decision === 'retain' ? 'RETAIN (Click to toggle EXCLUDED)' : 'EXCLUDED (Click to restore RETAIN)';
   updateCounts();
   saveDraft();
   if (ACTIVE_FILTER === 'retain' || ACTIVE_FILTER === 'excluded') applyFilter(ACTIVE_FILTER);
 }}
 function exportCsv() {{
   const rev = document.getElementById('reviewer').value.trim();
-  if (!rev) {{ alert('请先填写审核人姓名 (Reviewer)'); return; }}
+  if (!rev) {{ alert('Please enter Reviewer name before exporting.'); return; }}
   const cols = ['unit_key','recording_id','unit_id','auto_tier','decision','reviewer','note','quality_metrics_sha256','curation_policy_sha256'];
   const lines = [cols.join(',')];
   for (const row of ROWS) {{
@@ -690,8 +691,8 @@ def generate_cohort_review_html(
             )
             row_idx += 1
             cards.append(
-                f'<div class="card empty-card"><h4>{escape(rid_s)} — 零候选单元确认</h4>'
-                "<p>自动筛选通过 0 个 SUA 候选单元，导出时将自动写入 confirm_empty 确认行。</p></div>"
+                f'<div class="card empty-card"><h4>{escape(rid_s)} — Zero-Candidate Cohort</h4>'
+                "<p>0 candidate SUA units passed automatic screening; exporting will write a confirm_empty confirmation row.</p></div>"
             )
         else:
             for row in candidates.itertuples(index=False):
@@ -748,9 +749,9 @@ def generate_cohort_review_html(
                     f'<div class="wf">{svg}</div>'
                     + (f'<div class="isi">{isi_svg}</div>' if isi_svg else "")
                     + f'<div class="meta">SNR={snr_v:.2f} · ISI&lt;2ms={isi_v*100:.2f}% · Pres={pres_v:.2f} · N={int(n_sp)}</div>'
-                    f'<input class="note-input" type="text" placeholder="备注 note (可选)..." '
+                    f'<input class="note-input" type="text" placeholder="Optional note..." '
                     f'onclick="event.stopPropagation()" oninput="updateNote(this, {cur_idx})"/>'
-                    f'<div class="state">RETAIN (点击切换为 EXCLUDED)</div>'
+                    f'<div class="state">RETAIN (Click to toggle EXCLUDED)</div>'
                     f"</div>"
                 )
         sections_html.append(
@@ -763,12 +764,12 @@ def generate_cohort_review_html(
     )
     cohort_storage_key = f"ephysflow_cohort_review_v2::{cohort_key_hash[:24]}"
     html = f"""<!DOCTYPE html>
-<html lang="zh-CN">
+<html lang="en">
 <head>
 <meta charset="utf-8"/>
-<title>EphysFlow 全队列人工 SUA 波形审核</title>
+<title>EphysFlow Unified Cohort SUA Waveform Curation</title>
 <style>
-body {{ font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", sans-serif; background:#f8fafc; color:#0f172a; margin:0; padding:24px; }}
+body {{ font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background:#f8fafc; color:#0f172a; margin:0; padding:24px; }}
 .bar {{ display:flex; gap:10px; align-items:center; flex-wrap:wrap; background:#fff; border:1px solid #e2e8f0; border-radius:10px; padding:14px 16px; margin-bottom:14px; position:sticky; top:8px; z-index:10; }}
 .filters {{ display:flex; gap:8px; flex-wrap:wrap; margin-bottom:16px; }}
 .fbtn {{ padding:5px 12px; border:1px solid #cbd5e1; border-radius:999px; background:#fff; color:#334155; font-size:12.5px; font-weight:600; cursor:pointer; }}
@@ -792,12 +793,12 @@ h2 {{ font-size:16px; margin:20px 0 10px 0; border-bottom:1px solid #cbd5e1; pad
 </style>
 </head>
 <body>
-<h1>EphysFlow 全队列人工 SUA 波形审核 (Unified Cohort Curation)</h1>
-<p style="color:#475569;font-size:13.5px;">一次审核全部 {len(recording_ids)} 条记录。点击异常卡片切换为 <b>excluded</b>，本地自动保存草稿 (<code>localStorage</code>)；输入审核人姓名后一键导出合并的 <code>curation_overrides.csv</code>，然后运行 <code>ephys resume &lt;project&gt; --review-csv curation_overrides.csv</code>。</p>
+<h1>EphysFlow Unified Cohort SUA Waveform Curation</h1>
+<p style="color:#475569;font-size:13.5px;">Review all {len(recording_ids)} recordings in one place. Click any artifactual card to toggle to <b>excluded</b> (autosaved in <code>localStorage</code>). Enter Reviewer name, export the combined <code>curation_overrides.csv</code>, and run <code>ephys resume &lt;project&gt; --review-csv curation_overrides.csv</code>.</p>
 <div class="bar">
-  <label>审核人 (Reviewer): <input id="reviewer" placeholder="必填，如 Liuxd" oninput="saveDraft()"/></label>
-  <button onclick="exportCsv()">一键导出全队列 curation_overrides.csv</button>
-  <button class="secondary" onclick="clearDraft()">清除本地草稿 (Clear Draft)</button>
+  <label>Reviewer: <input id="reviewer" placeholder="Required, e.g. J. Smith" oninput="saveDraft()"/></label>
+  <button onclick="exportCsv()">Export Unified curation_overrides.csv</button>
+  <button class="secondary" onclick="clearDraft()">Clear Local Draft</button>
   <span id="counts" style="font-size:13px;color:#334155;"></span>
 </div>
 <div class="filters">
@@ -842,7 +843,7 @@ function loadDraft() {{
       if (el) {{
         el.classList.toggle('excluded', row.decision === 'excluded');
         el.classList.toggle('retain', row.decision === 'retain');
-        el.querySelector('.state').textContent = row.decision === 'retain' ? 'RETAIN (点击切换为 EXCLUDED)' : 'EXCLUDED (点击恢复 RETAIN)';
+        el.querySelector('.state').textContent = row.decision === 'retain' ? 'RETAIN (Click to toggle EXCLUDED)' : 'EXCLUDED (Click to restore RETAIN)';
         const inp = el.querySelector('.note-input');
         if (inp) inp.value = row.note || '';
       }}
@@ -858,7 +859,7 @@ function updateCounts() {{
   const e = ROWS.filter(x => x.decision === 'excluded').length;
   const c = ROWS.filter(x => x.decision === 'confirm_empty').length;
   const hi = ROWS.filter(x => x.high_isi).length;
-  document.getElementById('counts').textContent = `总行数: ${{ROWS.length}} | retain: ${{r}} | excluded: ${{e}} | confirm_empty: ${{c}} | High ISI: ${{hi}}`;
+  document.getElementById('counts').textContent = `Total rows: ${{ROWS.length}} | retain: ${{r}} | excluded: ${{e}} | confirm_empty: ${{c}} | High ISI: ${{hi}}`;
 }}
 function applyFilter(mode, btn) {{
   ACTIVE_FILTER = mode;
@@ -888,14 +889,14 @@ function toggleCard(el) {{
   item.decision = item.decision === 'retain' ? 'excluded' : 'retain';
   el.classList.toggle('excluded', item.decision === 'excluded');
   el.classList.toggle('retain', item.decision === 'retain');
-  el.querySelector('.state').textContent = item.decision === 'retain' ? 'RETAIN (点击切换为 EXCLUDED)' : 'EXCLUDED (点击恢复 RETAIN)';
+  el.querySelector('.state').textContent = item.decision === 'retain' ? 'RETAIN (Click to toggle EXCLUDED)' : 'EXCLUDED (Click to restore RETAIN)';
   updateCounts();
   saveDraft();
   if (ACTIVE_FILTER === 'retain' || ACTIVE_FILTER === 'excluded') applyFilter(ACTIVE_FILTER);
 }}
 function exportCsv() {{
   const rev = document.getElementById('reviewer').value.trim();
-  if (!rev) {{ alert('请先填写审核人姓名 (Reviewer)'); return; }}
+  if (!rev) {{ alert('Please enter Reviewer name before exporting.'); return; }}
   const cols = ['unit_key','recording_id','unit_id','auto_tier','decision','reviewer','note','quality_metrics_sha256','curation_policy_sha256'];
   const lines = [cols.join(',')];
   for (const row of ROWS) {{

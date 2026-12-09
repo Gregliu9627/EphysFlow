@@ -69,7 +69,7 @@ _INFERENTIAL_COLUMNS = frozenset(
 )
 
 SUB_ANIMAL_CAUTION_MESSAGE = (
-    "CAUTION (Pseudoreplication Risk / 伪重复提示): Sub-animal statistical unit "
+    "CAUTION (Pseudoreplication Risk): Sub-animal statistical unit "
     "(unit/channel/recording) used; multiple observations from the same animal are "
     "non-independent. Positive p/q values are exploratory — interpret with caution "
     "alongside animal-level summaries."

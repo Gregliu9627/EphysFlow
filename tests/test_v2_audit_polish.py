@@ -330,7 +330,7 @@ def test_strict_zero_bit_causal_1khz_phase_save_figure_sub_animal_recipe_and_cle
         ],
     )
     assert r_an.exit_code == 0, r_an.output
-    assert "CAUTION" in r_an.output or "伪重复" in r_an.output
+    assert "CAUTION" in r_an.output
     assert (deriv / "recipes" / "evoked-psth" / "sub_animal_group_comparison_statistics.parquet").is_file()
 
     r_rep = runner.invoke(app, ["report", str(proj_d)])
@@ -338,7 +338,7 @@ def test_strict_zero_bit_causal_1khz_phase_save_figure_sub_animal_recipe_and_cle
     md_txt = (deriv / "methods_draft.md").read_text(encoding="utf-8")
     html_txt = (deriv / "summary_report.html").read_text(encoding="utf-8")
     assert "pseudoreplication" in md_txt.lower()
-    assert "伪重复慎重解读提示" in html_txt
+    assert "Sub-Animal Statistical Unit Caution" in html_txt
 
     # ephys clean removes nested recordings/*/sorting/<mode>/<sorter>/sorter_work_*
     fake_work = lay.sorting / "sorter_work_dummy"

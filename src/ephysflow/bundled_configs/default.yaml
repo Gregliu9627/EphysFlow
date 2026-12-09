@@ -1,4 +1,4 @@
-# Default configuration for EphysFlow v2.0.0 (in-vivo electrophysiology)
+# Default configuration for EphysFlow v2.0.1 (in-vivo electrophysiology)
 project:
   random_seed: 1729
   minimum_n_for_test: 6

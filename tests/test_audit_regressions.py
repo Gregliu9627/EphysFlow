@@ -1476,8 +1476,8 @@ def test_r6_p2_report_marks_stale_recipes_pending_rerun_after_bundle_relock(tmp_
     html2 = (deriv / "summary_report.html").read_text(encoding="utf-8")
     assert "Completed standard downstream recipes: none yet." in md2
     assert "Outdated recipes pending re-run against current bundle_lock.json: repeated-stim." in md2
-    assert '<div class="k">已完成下游配方</div><div class="v">0</div>' in html2
-    assert "PENDING RE-RUN / 待重跑" in html2
+    assert '<div class="k">Completed Recipes</div><div class="v">0</div>' in html2
+    assert "PENDING RE-RUN" in html2
 
     # Once repeated-stim is re-run against the new bundle_lock.json, report lists it as completed again!
     assert runner.invoke(app, ["analyze", str(proj_dir), "--recipe", "repeated-stim", *stim_flags]).exit_code == 0
@@ -1637,8 +1637,8 @@ def test_r7_p1_after_precheck_before_resume_status_and_report_flag_pending_reloc
     assert "Completed standard downstream recipes: none yet." in md_mid
     assert "Bundle status: PENDING RE-LOCK" in md_mid
     assert "Outdated recipes pending re-run against current bundle_lock.json: repeated-stim." in md_mid
-    assert "PENDING RE-LOCK / 待重新锁包" in html_mid
-    assert '<div class="k">已完成下游配方</div><div class="v">0</div>' in html_mid
+    assert "PENDING RE-LOCK" in html_mid
+    assert '<div class="k">Completed Recipes</div><div class="v">0</div>' in html_mid
 
 
 # ===========================================================================
