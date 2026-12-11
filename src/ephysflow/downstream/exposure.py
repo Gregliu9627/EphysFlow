@@ -128,6 +128,10 @@ class ExposureClock:
         analysis_spans_by_mask_key: Mapping[str, Sequence[tuple[float, float]]] | None = None,
         active_start_s: float = 0.0,
         active_stop_s: float | None = None,
+        lfp_rereference_mode: str = "none",
+        lfp_channel_ids: Sequence[str] | None = None,
+        geometry_df: pd.DataFrame | None = None,
+        mask_domain: str | None = None,
     ) -> None:
         if not np.isfinite(total_duration_s) or total_duration_s <= 0:
             raise ValueError(f"total_duration_s must be positive and finite; got {total_duration_s!r}")
@@ -136,26 +140,33 @@ class ExposureClock:
         self.active_start_s = float(active_start_s)
         self.active_stop_s = float(total_duration_s if active_stop_s is None else active_stop_s)
         self.domain = str(domain).upper()
+        self._mask_domain = str(mask_domain or domain).upper()
         self._pad_s = float(pad_s)
         self._bad_intervals = bad_intervals.copy() if bad_intervals is not None else None
+        self._lfp_rereference_mode = str(lfp_rereference_mode or "none").strip().lower()
+        self._lfp_channel_ids = [str(c) for c in lfp_channel_ids] if lfp_channel_ids is not None else None
+        self._geometry_df = geometry_df.copy() if geometry_df is not None else None
+        clip_start = min(0.0, self.active_start_s)
         clip_stop = max(self.total_duration_s, self.active_stop_s)
         self.excluded_intervals = domain_masks_for_recording(
             bad_intervals,
             self.recording_id,
-            domain=self.domain,
+            domain=self._mask_domain,
             channel_ids=channel_ids,
             pad_s=pad_s,
             total_duration_s=clip_stop,
+            clip_start_s=clip_start,
         )
         # Stream-wide masks only (blank channel_id): ensures Channel A's local mask
         # never marks Channel B's sliding windows globally non-estimable.
         self.stream_excluded_intervals = domain_masks_for_recording(
             bad_intervals,
             self.recording_id,
-            domain=self.domain,
+            domain=self._mask_domain,
             channel_ids=(),
             pad_s=pad_s,
             total_duration_s=clip_stop,
+            clip_start_s=clip_start,
         )
         self.analysis_spans_by_mask_key: dict[str, list[tuple[float, float]]] = {
             str(k): merge_intervals(v)
@@ -169,8 +180,12 @@ class ExposureClock:
         recording_id: str,
         *,
         domain: str = "WBC",
-        pad_s: float = 0.0,
+        pad_s: float | None = None,
     ) -> "ExposureClock":
+        lock_payload = getattr(bundle, "lock_payload", None)
+        lock_pad = lock_payload.get("qc_mask_padding_sec") if isinstance(lock_payload, Mapping) else None
+        eff_pad_s = float(pad_s) if pad_s is not None else (float(lock_pad) if lock_pad is not None else 0.0)
+        mua_pad_s = eff_pad_s if (pad_s is not None or lock_pad is not None) else 0.5
         iv_map = bundle.clean_interval_map(recording_id)
         by_key: dict[str, list[tuple[float, float]]] = {}
         if not iv_map.empty and {"mask_key", "analysis_start_s", "analysis_stop_s"} <= set(iv_map.columns):
@@ -218,7 +233,7 @@ class ExposureClock:
                             recording_id,
                             domain="WBC",
                             channel_ids=[cid_m],
-                            pad_s=0.5,
+                            pad_s=mua_pad_s,
                             total_duration_s=rec_dur_s,
                         )
                         raw_clean_m = subtract_intervals(0.0, rec_dur_s, ex_m)
@@ -232,15 +247,89 @@ class ExposureClock:
             if hasattr(bundle, "stream_coverage_s")
             else (0.0, bundle.recording_duration_s(recording_id))
         )
+        # Resolve LFP spatial re-reference mode, usable LFP contacts & geometry from bundle for
+        # accurate constituent masking under CAR / CMR / local_laplacian_1d / bipolar_adjacent!
+        lfp_reref_mode = "none"
+        if isinstance(lock_payload, Mapping):
+            lfp_reref_mode = str(lock_payload.get("lfp_rereference_mode") or "").strip().lower()
+            if not lfp_reref_mode:
+                rec_entry = (lock_payload.get("recordings") or {}).get(str(recording_id)) or {}
+                lfp_reref_mode = str(rec_entry.get("lfp_rereference_mode") or "").strip().lower()
+        if not lfp_reref_mode:
+            hw_meta = getattr(bundle, "hardware_topology", None)
+            if isinstance(hw_meta, Mapping):
+                lfp_reref_mode = str(hw_meta.get("lfp_rereference_mode") or "").strip().lower()
+        lfp_reref_mode = lfp_reref_mode or "none"
+
+        lfp_src_dom = (
+            str(bundle.lfp_source_domain(recording_id)).strip().upper()
+            if callable(getattr(bundle, "lfp_source_domain", None))
+            else "WBC"
+        )
+        eff_mask_domain = "JOINT" if (str(domain).strip().upper() == "LFP" and lfp_src_dom == "WBC") else str(domain).strip().upper()
+
+        lfp_ch_list: list[str] | None = None
+        lfp_qc_fn = getattr(bundle, "lfp_channel_qc", None)
+        if callable(lfp_qc_fn):
+            try:
+                qc_df_b = lfp_qc_fn(recording_id)
+                if qc_df_b is not None and not qc_df_b.empty and "channel_id" in qc_df_b.columns:
+                    qc_u = qc_df_b.loc[qc_df_b["is_usable"].astype(bool)] if "is_usable" in qc_df_b.columns else qc_df_b
+                    cands = [str(c).strip() for c in qc_u["channel_id"].dropna().tolist() if str(c).strip()]
+                    if cands:
+                        lfp_ch_list = cands
+            except Exception:
+                pass
+        if lfp_ch_list is None and lfp_reref_mode != "bipolar_adjacent":
+            tr_fn = getattr(bundle, "lfp_traces", None)
+            if callable(tr_fn):
+                try:
+                    tr_obj = tr_fn(recording_id)
+                    if isinstance(tr_obj, Mapping) and tr_obj.get("channel_ids"):
+                        cands = [str(c).strip() for c in tr_obj["channel_ids"] if str(c).strip()]
+                        if cands:
+                            lfp_ch_list = cands
+                except Exception:
+                    pass
+            if lfp_ch_list is None:
+                for lfp_tbl_attr in ("lfp_band_power", "lfp_aperiodic"):
+                    tbl_fn = getattr(bundle, lfp_tbl_attr, None)
+                    if callable(tbl_fn):
+                        try:
+                            tbl_df_b = tbl_fn(recording_id)
+                            if tbl_df_b is not None and not tbl_df_b.empty and "channel_id" in tbl_df_b.columns:
+                                cands = list(dict.fromkeys(str(c).strip() for c in tbl_df_b["channel_id"].dropna().tolist() if str(c).strip()))
+                                if cands:
+                                    lfp_ch_list = cands
+                                    break
+                        except Exception:
+                            pass
+        if lfp_ch_list is None and lfp_src_dom != "LFP":
+            wbc_qc_fn = getattr(bundle, "channel_qc", None)
+            if callable(wbc_qc_fn):
+                try:
+                    qc_df_b = wbc_qc_fn(recording_id)
+                    if qc_df_b is not None and not qc_df_b.empty and "channel_id" in qc_df_b.columns:
+                        qc_u = qc_df_b.loc[qc_df_b["is_usable"].astype(bool)] if "is_usable" in qc_df_b.columns else qc_df_b
+                        cands = [str(c).strip() for c in qc_u["channel_id"].dropna().tolist() if str(c).strip()]
+                        if cands:
+                            lfp_ch_list = cands
+                except Exception:
+                    pass
+        geom_df_b = getattr(bundle, "geometry", None)
         return cls(
             recording_id=recording_id,
             total_duration_s=bundle.recording_duration_s(recording_id),
             bad_intervals=bundle.bad_intervals(recording_id),
             domain=domain,
-            pad_s=pad_s,
+            pad_s=eff_pad_s,
             analysis_spans_by_mask_key=by_key,
             active_start_s=cov_s,
             active_stop_s=cov_e,
+            lfp_rereference_mode=lfp_reref_mode,
+            lfp_channel_ids=lfp_ch_list,
+            geometry_df=geom_df_b,
+            mask_domain=eff_mask_domain,
         )
 
     def clean_spans(
@@ -259,9 +348,10 @@ class ExposureClock:
         e = float(np.clip(float(stop_s), lo_bound, hi_bound))
         if e <= s:
             return []
+        clip_start = min(0.0, lo_bound)
         clip_stop = max(self.total_duration_s, hi_bound)
         if mask_key is not None:
-            mk = str(mask_key)
+            mk = str(mask_key).strip()
             # `analysis_spans_by_mask_key` encodes WBC sorting exposure (never LFP masks!).
             # For LFP, ALWAYS subtract LFP channel+stream masks; for JOINT, enforce BOTH LFP/JOINT
             # domain masks AND any matching WBC sorting spans so channel LFP artifacts are never skipped!
@@ -276,22 +366,37 @@ class ExposureClock:
                         channel_ids=[mk],
                         pad_s=self._pad_s,
                         total_duration_s=clip_stop,
+                        clip_start_s=clip_start,
                     )
                     return subtract_intervals(s, e, ch_excl)
             else:
                 if self._bad_intervals is not None and mk:
+                    from ..core.bundle import _resolve_lfp_mask_constituents
+
+                    const_chs = _resolve_lfp_mask_constituents(
+                        mk,
+                        self._bad_intervals,
+                        rereference_mode=self._lfp_rereference_mode,
+                        all_lfp_channels=self._lfp_channel_ids,
+                        geometry_df=self._geometry_df,
+                        recording_id=self.recording_id,
+                    )
                     ch_excl = domain_masks_for_recording(
                         self._bad_intervals,
                         self.recording_id,
-                        domain=self.domain,
-                        channel_ids=[mk],
+                        domain=self._mask_domain,
+                        channel_ids=const_chs,
                         pad_s=self._pad_s,
                         total_duration_s=clip_stop,
+                        clip_start_s=clip_start,
                     )
                     spans = subtract_intervals(s, e, ch_excl)
-                else:
+                elif mk:
                     spans = [(s, e)]
-                if self.domain == "JOINT" and mk in self.analysis_spans_by_mask_key:
+                else:
+                    excl_empty = self.stream_excluded_intervals if stream_wide_only else self.excluded_intervals
+                    spans = subtract_intervals(s, e, excl_empty)
+                if self.domain == "JOINT" and mk and mk in self.analysis_spans_by_mask_key:
                     spans = intersect_intervals(spans, self.analysis_spans_by_mask_key[mk])
                 return spans
         excl = self.stream_excluded_intervals if stream_wide_only else self.excluded_intervals
@@ -463,7 +568,9 @@ class ExposureClock:
                     if (nom_win_raw is not None and not pd.isna(nom_win_raw) and np.isfinite(float(nom_win_raw)) and float(nom_win_raw) > 0.0)
                     else decl_dur
                 )
-                if min_vf is not None and not pd.isna(min_vf):
+                if mvf_param is not None:
+                    estimable = has_sufficient_valid_duration(val_dur, ref_dur, mvf_param)
+                elif min_vf is not None and not pd.isna(min_vf):
                     estimable = has_sufficient_valid_duration(val_dur, ref_dur, float(min_vf))
                 elif min_req_raw is not None and not pd.isna(min_req_raw):
                     min_req_f = float(min_req_raw)
@@ -476,8 +583,6 @@ class ExposureClock:
                         if min_req_f == 0.0
                         else has_sufficient_valid_duration(val_dur, min_req_f, 1.0)
                     )
-                elif mvf_param is not None:
-                    estimable = has_sufficient_valid_duration(val_dur, ref_dur, mvf_param)
                 else:
                     estimable = bool(w_row.get("estimable", True)) and (val_dur > 0.0)
                 if mvd_param is not None and mvd_param > 0.0:

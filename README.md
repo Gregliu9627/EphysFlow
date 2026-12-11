@@ -1,6 +1,6 @@
 # EphysFlow
 
-**Version 2.0.1** · MIT License · PyPI: [`ephysflow`](https://pypi.org/project/ephysflow/) · Companion AI Skill: [`EphysFlow-Agent`](https://github.com/Gregliu9627/EphysFlow-Agent)
+**Version 2.0.2** · MIT License · PyPI: [`ephysflow`](https://pypi.org/project/ephysflow/) · Companion AI Skill: [`EphysFlow-Agent`](https://github.com/Gregliu9627/EphysFlow-Agent)
 
 **EphysFlow** is a reproducible, QC-first, animal-level in-vivo extracellular electrophysiology pipeline and downstream statistical engine built for real-world neuroscience workflows.
 

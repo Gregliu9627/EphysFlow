@@ -204,6 +204,7 @@ def generate_summary_and_methods(derivatives: str | Path) -> tuple[Path, Path]:
     )
 
     guard_vals: set[float] = set()
+    mua_guard_vals: set[float] = set()
     for info in recs.values():
         cim_entry = ((info.get("artifacts") or {}).get("clean_interval_map") or {})
         rel = cim_entry.get("relpath")
@@ -214,10 +215,19 @@ def generate_summary_and_methods(derivatives: str | Path) -> tuple[Path, Path]:
             try:
                 cim_df = read_table(cim_path)
                 if "boundary_exclusion_ms" in cim_df.columns and not cim_df.empty:
-                    vals = pd.to_numeric(cim_df["boundary_exclusion_ms"], errors="coerce").dropna().to_numpy(float)
-                    for v in vals:
+                    if "mask_key" in cim_df.columns:
+                        is_mua_mk = cim_df["mask_key"].fillna("").astype(str).str.startswith("mua__")
+                        sua_vals = pd.to_numeric(cim_df.loc[~is_mua_mk, "boundary_exclusion_ms"], errors="coerce").dropna().to_numpy(float)
+                        mua_vals = pd.to_numeric(cim_df.loc[is_mua_mk, "boundary_exclusion_ms"], errors="coerce").dropna().to_numpy(float)
+                    else:
+                        sua_vals = pd.to_numeric(cim_df["boundary_exclusion_ms"], errors="coerce").dropna().to_numpy(float)
+                        mua_vals = np.empty(0, dtype=float)
+                    for v in sua_vals:
                         if np.isfinite(v) and v >= 0.0:
                             guard_vals.add(round(float(v), 6))
+                    for v in mua_vals:
+                        if np.isfinite(v) and v >= 0.0:
+                            mua_guard_vals.add(round(float(v), 6))
             except Exception:
                 pass
     if guard_vals:
@@ -226,6 +236,13 @@ def generate_summary_and_methods(derivatives: str | Path) -> tuple[Path, Path]:
             f"{sorted_g[0]:g} ms"
             if len(sorted_g) == 1
             else "/".join(f"{v:g}" for v in sorted_g) + " ms"
+        )
+    elif mua_guard_vals:
+        sorted_mg = sorted(mua_guard_vals)
+        guard_label = (
+            f"{sorted_mg[0]:g} ms"
+            if len(sorted_mg) == 1
+            else "/".join(f"{v:g}" for v in sorted_mg) + " ms"
         )
     else:
         guard_label = "20 ms"
@@ -242,15 +259,113 @@ def generate_summary_and_methods(derivatives: str | Path) -> tuple[Path, Path]:
     else:
         ref_clause = f"Explicit leave-one-out spatial re-referencing (`spike_reference: {spike_ref}`, scope: `{spike_ref_scope}`) was applied prior to spike sorting."
 
+    qc_cfg = pre_cfg.get("qc") or {}
+    qc_profile = str(qc_cfg.get("profile", "standard")).strip().lower() or "standard"
     lfp_cfg = pre_cfg.get("lfp") or {}
     lfp_reref = str(pre_extra.get("lfp_rereference_mode", lock.get("lfp_rereference_mode", "none"))).strip().lower()
-    notch_mode = str(lfp_cfg.get("notch_mode", "off")).strip().lower()
+    raw_nm = lfp_cfg.get("notch_mode", "off")
+    notch_mode = "on" if raw_nm is True else ("off" if raw_nm is False else str(raw_nm).strip().lower())
     psd_method = str(lfp_cfg.get("psd_method", "welch")).strip().lower()
+
+    # Inspect actual spike bandpass cutoffs, taper/padding parameters, curation source (Phy vs HTML),
+    # and observed psd_method_used across locked manifests/tables.
+    bp_cutoffs: set[tuple[float, float]] = set()
+    taper_vals: set[float] = set()
+    obs_psd_methods: set[str] = set()
+    used_phy_curation = False
+    used_html_curation = False
+    actual_rates_map = pre_extra.get("actual_stream_sampling_rates_hz") or {}
+    mask_pad_sec = float(qc_cfg.get("mask_padding_sec", 0.5))
+    for rid_m, info_m in recs.items():
+        bp_rel = ((info_m.get("artifacts") or {}).get("lfp_band_power") or {}).get("relpath")
+        if bp_rel:
+            bp_p = (root / str(bp_rel)).resolve()
+            if bp_p.is_file():
+                try:
+                    bp_df_m = read_table(bp_p)
+                    if not bp_df_m.empty and "psd_method_used" in bp_df_m.columns:
+                        for pm in bp_df_m["psd_method_used"].dropna().astype(str).str.strip().tolist():
+                            if pm:
+                                obs_psd_methods.add(pm)
+                except Exception:
+                    pass
+        sort_mf_p = root / "recordings" / str(rid_m) / "sorting" / str(lock.get("sorting_mode", "per_channel")) / str(lock.get("sorter", "mountainsort5")) / "run_manifest.json"
+        if sort_mf_p.is_file():
+            try:
+                smf = read_run_manifest(sort_mf_p) or {}
+                smf_cfg = smf.get("config") or {}
+                fcfg = smf_cfg.get("filtering") or {}
+                scfg = smf_cfg.get("sorting") or {}
+                lo_bp = float(fcfg.get("spike_low_hz", scfg.get("bandpass_min_hz", 300.0)))
+                hi_bp = float(fcfg.get("spike_high_hz", scfg.get("bandpass_max_hz", 6000.0)))
+                rec_sf_info = actual_rates_map.get(str(rid_m)) or {}
+                wbc_sf_m = float(rec_sf_info.get("wbc_sampling_rate_hz", 0.0) or 0.0)
+                if wbc_sf_m > 0.0:
+                    hi_bp = min(hi_bp, round(0.45 * wbc_sf_m, 3))
+                if np.isfinite(lo_bp) and np.isfinite(hi_bp) and hi_bp > lo_bp:
+                    bp_cutoffs.add((round(lo_bp, 3), round(hi_bp, 3)))
+                tap_v = scfg.get("silence_taper_ms")
+                if tap_v is not None and np.isfinite(float(tap_v)):
+                    taper_vals.add(round(float(tap_v), 3))
+            except Exception:
+                pass
+        arts_m = info_m.get("artifacts") or {}
+        cur_rel = (
+            (arts_m.get("curated_units") or arts_m.get("curation_status") or arts_m.get("curated_unit_metrics") or {})
+            .get("relpath")
+        )
+        if cur_rel:
+            cur_p = (root / str(cur_rel)).resolve()
+            cand_note_files = [cur_p.parent / "curation_overrides.csv", cur_p]
+            for cand_np in cand_note_files:
+                if not cand_np.is_file():
+                    continue
+                try:
+                    cur_df_m = read_table(cand_np)
+                    if not cur_df_m.empty and "note" in cur_df_m.columns:
+                        notes_s = cur_df_m["note"].fillna("").astype(str).str.strip().str.lower()
+                        if notes_s.str.startswith("phy:").any():
+                            used_phy_curation = True
+                        if (~notes_s.str.startswith("phy:")).any():
+                            used_html_curation = True
+                        break
+                except Exception:
+                    pass
+    if len(bp_cutoffs) == 1:
+        lo_b, hi_b = next(iter(bp_cutoffs))
+        bandpass_clause = f" ({lo_b:g}–{hi_b:g} Hz)"
+    elif len(bp_cutoffs) > 1:
+        bandpass_clause = " (" + ", ".join(f"{lo_b:g}–{hi_b:g} Hz" for lo_b, hi_b in sorted(bp_cutoffs)) + ")"
+    else:
+        bandpass_clause = ""
+    taper_label = (
+        f"{next(iter(taper_vals)):g} ms"
+        if len(taper_vals) == 1
+        else ("/".join(f"{v:g}" for v in sorted(taper_vals)) + " ms" if taper_vals else "3 ms")
+    )
+    sorter_name_str = str(lock.get("sorter", "unknown"))
+    sorter_extra_clause = (
+        " (with internal Kilosort4 median re-referencing disabled)"
+        if "kilosort" in sorter_name_str.lower()
+        else ""
+    )
+    if used_phy_curation and used_html_curation:
+        curation_iface = "Phy (`cluster_group.tsv` / `cluster_info.tsv`) and the offline `unit_review.html` / `cohort_unit_review.html` interface"
+    elif used_phy_curation:
+        curation_iface = "Phy (`cluster_group.tsv` / `cluster_info.tsv` imported via `ephys resume --phy-dir`)"
+    else:
+        curation_iface = "the offline `unit_review.html` / `cohort_unit_review.html` interface"
+    psd_fallback_note = (
+        f" (observed methods: {', '.join(sorted(obs_psd_methods))})"
+        if (obs_psd_methods and obs_psd_methods != {psd_method})
+        else ""
+    )
 
     # Scan completed recipe statistics tables for small-N permutation/rank-test power warnings
     # and for sub-animal exploratory statistics carrying pseudoreplication caution flags.
     power_warn_recipes: list[str] = []
     sub_animal_caution_sources: list[str] = []
+    mua_fallback_recipes: list[str] = []
     _sub_entity_cols = {"unit_key", "unit_id", "channel_id", "channel_i", "channel_j", "recording_id"}
     _inf_p_cols = {"p_value", "pvalue", "fdr_q_value", "q_value", "p_adj", "padj"}
     scan_dirs: list[tuple[str, Path]] = [(f"recipes/{rn}", root / "recipes" / rn) for rn in recipe_names]
@@ -266,6 +381,15 @@ def generate_summary_and_methods(derivatives: str | Path) -> tuple[Path, Path]:
             continue
         is_recipe_dir = label_dir.startswith("recipes/")
         rn = label_dir.split("/", 1)[1] if is_recipe_dir else label_dir
+        if is_recipe_dir:
+            rsum_p = rdir / "recipe_summary.json"
+            if rsum_p.is_file():
+                try:
+                    rsum = json.loads(rsum_p.read_text(encoding="utf-8"))
+                    if rsum.get("mua_fallback_recordings"):
+                        mua_fallback_recipes.append(rn)
+                except Exception:
+                    pass
         for sp in sorted(list(rdir.glob("*.parquet")) + list(rdir.glob("*.csv"))):
             try:
                 sdf = read_table(sp)
@@ -274,11 +398,16 @@ def generate_summary_and_methods(derivatives: str | Path) -> tuple[Path, Path]:
                 scols = set(sdf.columns)
                 if (
                     is_recipe_dir
-                    and sp.name.endswith("_statistics.parquet")
+                    and sp.name.endswith(("_statistics.parquet", "_contrasts.parquet", "_paired.parquet"))
                     and "alpha_0p05_achievable" in scols
                     and rn not in power_warn_recipes
                 ):
-                    if (sdf["alpha_0p05_achievable"] == False).any():  # noqa: E712
+                    tested_mask = (
+                        sdf["test_status"].fillna("").astype(str).str.strip().str.lower().str.startswith("tested")
+                        if "test_status" in scols
+                        else pd.Series(True, index=sdf.index)
+                    )
+                    if ((sdf["alpha_0p05_achievable"] == False) & tested_mask).any():  # noqa: E712
                         power_warn_recipes.append(rn)
                 has_caution_col = "pseudoreplication_caution" in scols and sdf["pseudoreplication_caution"].fillna(False).astype(bool).any()
                 has_sub_inf_cols = bool(_inf_p_cols & scols) and bool(_sub_entity_cols & scols)
@@ -294,6 +423,16 @@ def generate_summary_and_methods(derivatives: str | Path) -> tuple[Path, Path]:
         if power_warn_recipes
         else ""
     )
+    mua_methods_note = (
+        f" Channel-level MUA fallback (`--use-mua-fallback`) was invoked for zero-SUA recordings in: {', '.join(sorted(set(mua_fallback_recipes)))}; these rows are explicitly labeled `entity_type=channel_mua`."
+        if mua_fallback_recipes
+        else ""
+    )
+    phenotype_clause = (
+        " Phenotype composition fractions preserved complete animal-by-cluster grids (including 0% entries) after excluding quality sentinels (`waveform_invalid`, `waveform_ambiguous`)."
+        if "phenotype-compare" in recipe_names
+        else ""
+    )
     sub_animal_methods_note = (
         " Sub-animal exploratory inference caution (pseudoreplication risk): exploratory unit-, channel-, or recording-level statistical tables "
         f"({', '.join(sub_animal_caution_sources[:8])}) were retained with explicit caution metadata. Because multiple units/channels from the same "
@@ -305,13 +444,13 @@ def generate_summary_and_methods(derivatives: str | Path) -> tuple[Path, Path]:
     methods_text = f"""# Methods Draft (Auto-Populated by EphysFlow v{__version__})
 
 ## Electrophysiological Signal Processing and Spike Sorting
-In-vivo extracellular recordings (n = {len(recs)} recordings; electrode topology: `{lock.get('electrode_type', 'unknown')}`; sorting mode: `{lock.get('sorting_mode', 'unknown')}`) were processed using **EphysFlow v{__version__}**. Channel health was assessed via DC-removed AC RMS, stationary MAD ratio screening, ADC stuck-sample/rail-clipping checks, finite-sample verification, and chunked band-aware artifact detection with closed-loop bad-channel demotion. Recordings were median-centered and masked artifact spans were silenced on the native continuous acquisition axis using smooth half-cosine tapers prior to bandpass filtering. {ref_clause} LFP spectra were estimated on clean spans via `{psd_method}` (spatial re-referencing: `{lfp_reref}`; mains notch mode: `{notch_mode}`). Spike sorting was performed with `{lock.get('sorter', 'unknown')}` (with internal Kilosort4 median re-referencing disabled where applicable). Spikes falling within masked intervals or within the {guard_label} segment-boundary guard were excluded from both counts and exposure denominators.
+In-vivo extracellular recordings (n = {len(recs)} recordings; electrode topology: `{lock.get('electrode_type', 'unknown')}`; sorting mode: `{lock.get('sorting_mode', 'unknown')}`) were processed using **EphysFlow v{__version__}**. Channel health was assessed under QC profile `{qc_profile}` via DC-removed AC RMS, stationary MAD ratio screening, ADC stuck-sample/rail-clipping checks, finite-sample verification, and chunked band-aware artifact detection with closed-loop bad-channel demotion (artifact mask padding: {mask_pad_sec:g} s). Recordings were median-centered and masked artifact spans were silenced on the native continuous acquisition axis using smooth {taper_label} half-cosine tapers prior to bandpass filtering{bandpass_clause}. {ref_clause} LFP spectra were estimated on clean spans via `{psd_method}`{psd_fallback_note} (spatial re-referencing: `{lfp_reref}`; mains notch mode: `{notch_mode}`). Spike sorting was performed with `{sorter_name_str}`{sorter_extra_clause}. Spikes falling within masked intervals or within the {guard_label} segment-boundary guard were excluded from both counts and exposure denominators.
 
 ## Mandatory Manual Single-Unit Curation
-Automatic multi-metric screening (`strict_sua` / `usable_responsive`) served solely as candidate triage. Every candidate unit was manually inspected in the offline `unit_review.html` / `cohort_unit_review.html` interface (reviewer(s): {', '.join(reviewers) or 'recorded in curation_status.json'}), yielding a total of {total_units} curated single units locked via SHA-256 checksums in `bundle_lock.json`.
+Automatic multi-metric screening (`strict_sua` / `usable_responsive`) served solely as candidate triage. Every candidate unit was manually inspected in {curation_iface} (reviewer(s): {', '.join(reviewers) or 'recorded in curation_status.json'}), yielding a total of {total_units} curated single units locked via SHA-256 checksums in `bundle_lock.json`.
 
 ## Statistical Inference
-All downstream analyses consumed the hash-locked `CanonicalEphysBundle` through guardrailed `ephysflow.downstream` primitives. Firing rates used exact mask- and guard-corrected `valid_duration_s` denominators on complete zero-preserving rectangular unit-by-window grids. Primary confirmatory inference aggregates unit and channel metrics within each recording and then averages with equal recording weight within each biological replicate (`animal_id`; declared experimental design: `{lock.get('experimental_design', 'unknown')}`). Phenotype composition fractions preserved complete animal-by-cluster grids (including 0% entries) after excluding quality sentinels (`waveform_invalid`, `waveform_ambiguous`). Underpowered cohorts (`N < minimum_n_for_test`) were reported descriptively with effect sizes only; multiplicity was controlled within coherent hypothesis families using Benjamini–Hochberg FDR (`fdr_q_value`). Completed standard downstream recipes: {', '.join(recipe_names) or 'none yet'}.{power_warn_note}{sub_animal_methods_note}{relock_methods_note}{stale_methods_note}
+All downstream analyses consumed the hash-locked `CanonicalEphysBundle` through guardrailed `ephysflow.downstream` primitives. Firing rates used exact mask- and guard-corrected `valid_duration_s` denominators on complete zero-preserving rectangular unit-by-window grids. Primary confirmatory inference aggregates unit and channel metrics within each recording and then averages with equal recording weight within each biological replicate (`animal_id`; declared experimental design: `{lock.get('experimental_design', 'unknown')}`).{phenotype_clause} Underpowered cohorts (`N < minimum_n_for_test`) were reported descriptively with effect sizes only; multiplicity was controlled within coherent hypothesis families using Benjamini–Hochberg FDR (`fdr_q_value`). Completed standard downstream recipes: {', '.join(recipe_names) or 'none yet'}.{power_warn_note}{mua_methods_note}{sub_animal_methods_note}{relock_methods_note}{stale_methods_note}
 """
     methods_path = root / "methods_draft.md"
     methods_path.write_text(methods_text, encoding="utf-8")

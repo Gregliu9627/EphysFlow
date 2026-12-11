@@ -17,7 +17,10 @@ EFFECTIVE_CHANNEL_QC_NAME = "channel_qc_effective.parquet"
 
 
 def safe_slug(text: str) -> str:
-    return re.sub(r"[^A-Za-z0-9_.-]+", "_", str(text)).strip("_") or "item"
+    cleaned = re.sub(r"[^A-Za-z0-9_.-]+", "_", str(text)).strip("._")
+    if not cleaned or cleaned in {".", ".."}:
+        return "item"
+    return cleaned
 
 
 def run_manifest_path(directory: str | Path) -> Path:
@@ -32,7 +35,7 @@ def list_recording_ids(derivatives: str | Path) -> list[str]:
     rec_root = Path(derivatives) / "recordings"
     if not rec_root.is_dir():
         return []
-    return sorted(p.name for p in rec_root.iterdir() if p.is_dir())
+    return sorted(p.name for p in rec_root.iterdir() if p.is_dir() and not p.name.startswith("."))
 
 
 @dataclass(frozen=True)
@@ -47,7 +50,16 @@ class RecordingLayout:
     @property
     def root(self) -> Path:
         rid = str(self.recording_id).strip()
-        if not rid or "/" in rid or "\\" in rid or ".." in Path(rid).parts or rid in {".", ".."}:
+        if (
+            not rid
+            or rid.startswith(".")
+            or "/" in rid
+            or "\\" in rid
+            or ":" in rid
+            or "\x00" in rid
+            or ".." in Path(rid).parts
+            or rid in {".", ".."}
+        ):
             raise ValueError(f"Unsafe recording_id for filesystem path: {self.recording_id!r}")
         return self.derivatives / "recordings" / rid
 

@@ -187,6 +187,149 @@ def bh_fdr(values: Sequence[float]) -> np.ndarray:
     return out
 
 
+def _safe_wilcoxon_min_p(nz: int) -> float:
+    if nz < 1:
+        return np.nan
+    return float(math.ldexp(1.0, 1 - int(nz))) if nz <= 1075 else 0.0
+
+
+def _safe_mwu_min_p(n1: int, n2: int) -> float:
+    if n1 < 1 or n2 < 1:
+        return np.nan
+    n_tot = int(n1) + int(n2)
+    if n_tot <= 1000:
+        return float(2 / math.comb(n_tot, int(n1)))
+    log_p = math.log(2.0) - (math.lgamma(n_tot + 1) - math.lgamma(int(n1) + 1) - math.lgamma(int(n2) + 1))
+    return 0.0 if log_p < -745.0 else float(math.exp(log_p))
+
+
+def _safe_friedman_min_p(k_grp: int, n_complete: int) -> float:
+    if n_complete < 2 or k_grp < 2:
+        return np.nan
+    if n_complete <= 40 and k_grp <= 10:
+        return float(1 / (math.factorial(int(k_grp)) ** (int(n_complete) - 1)))
+    log_p = -(int(n_complete) - 1) * math.lgamma(int(k_grp) + 1)
+    return 0.0 if log_p < -745.0 else float(math.exp(log_p))
+
+
+def _safe_kw_min_p(ns_arr: Sequence[int]) -> float:
+    ns = [int(n) for n in ns_arr]
+    if not ns or any(n < 1 for n in ns):
+        return np.nan
+    n_tot = sum(ns)
+    if n_tot <= 1000:
+        mult_c = math.factorial(n_tot) // math.prod(math.factorial(n) for n in ns)
+        sym_c = math.factorial(len(ns))
+        return float(min(1.0, sym_c / max(1, mult_c)))
+    log_mult = math.lgamma(n_tot + 1) - sum(math.lgamma(n + 1) for n in ns)
+    log_p = math.lgamma(len(ns) + 1) - log_mult
+    if log_p >= 0.0:
+        return 1.0
+    return 0.0 if log_p < -745.0 else float(math.exp(log_p))
+
+
+def _exact_or_safe_wilcoxon_p(diffs: np.ndarray, tol: float, *, tie_tol: float | None = None) -> float:
+    """Exact two-sided signed-rank p-value (handling zeros and near-tied magnitudes cleanly)."""
+    arr = np.asarray(diffs, dtype=float)
+    nz_diffs = arr[np.isfinite(arr) & (np.abs(arr) > tol)]
+    nz = int(nz_diffs.size)
+    if nz == 0:
+        return float("nan")
+    abs_nz = np.abs(nz_diffs)
+    max_abs_nz = float(np.max(abs_nz))
+    base_tie = (
+        float(tie_tol)
+        if (tie_tol is not None and np.isfinite(tie_tol) and tie_tol > 0.0)
+        else (float(tol) if (np.isfinite(tol) and tol > 0.0) else 0.0)
+    )
+    eff_tie_tol = max(base_tie, 1.0e-12 * max_abs_nz if max_abs_nz > 0.0 else 0.0)
+    snapped_abs = _snap_near_ties(abs_nz, eff_tie_tol)
+    snapped_diffs = np.copysign(snapped_abs, nz_diffs)
+    if nz <= 15:
+        ranks = stats.rankdata(snapped_abs, method="average").astype(np.float64, copy=False)
+        obs_s = abs(float(np.sum(np.where(snapped_diffs > 0.0, ranks, -ranks))))
+        bits = (np.arange(1 << nz, dtype=np.uint32)[:, None] >> np.arange(nz, dtype=np.uint32)) & 1
+        signs = np.where(bits == 1, 1.0, -1.0)
+        perm_s = np.abs(signs @ ranks)
+        return float(np.mean(perm_s >= obs_s - 1.0e-12))
+    return float(stats.wilcoxon(snapped_diffs, zero_method="wilcox", method="auto").pvalue)
+
+
+def _snap_near_ties(vals: np.ndarray, tol: float) -> np.ndarray:
+    """Cluster finite values whose consecutive sorted gap is <= `tol` to their cluster mean.
+
+    Prevents sub-1e-12 floating-point representation jitter from breaking mathematical ties
+    in rank-based nonparametric tests (Mann-Whitney U, Kruskal-Wallis, Friedman).
+    """
+    arr = np.asarray(vals, dtype=float).copy()
+    if arr.size <= 1 or not (np.isfinite(tol) and tol > 0.0):
+        return arr
+    fin_idx = np.flatnonzero(np.isfinite(arr))
+    if fin_idx.size <= 1:
+        return arr
+    order = fin_idx[np.argsort(arr[fin_idx], kind="mergesort")]
+    svals = arr[order]
+    start = 0
+    n = int(svals.size)
+    for i in range(1, n + 1):
+        if i == n or (svals[i] - svals[i - 1]) > tol:
+            if i - start > 1:
+                arr[order[start:i]] = float(np.mean(svals[start:i]))
+            start = i
+    return arr
+
+
+def _exact_or_safe_mannwhitney_p(a2: np.ndarray, a1: np.ndarray) -> float:
+    """Exact permutation rank-sum p-value when C(n1+n2, n1) <= 5000 (preventing tie normal-approx leaks)."""
+    v1 = np.asarray(a1, dtype=float)
+    v2 = np.asarray(a2, dtype=float)
+    n1, n2 = int(v1.size), int(v2.size)
+    if n1 == 0 or n2 == 0:
+        return float("nan")
+    pooled_raw = np.concatenate([v1, v2])
+    max_abs = float(np.max(np.abs(pooled_raw))) if pooled_raw.size else 0.0
+    tol = 1.0e-12 * max_abs if max_abs > 0.0 else 0.0
+    if float(np.ptp(pooled_raw)) <= tol:
+        return float("nan")
+    pooled = _snap_near_ties(pooled_raw, tol)
+    if float(np.ptp(pooled)) <= tol:
+        return float("nan")
+    n_tot = n1 + n2
+    n_comb = math.comb(n_tot, n1)
+    if n_comb <= 5000:
+        ranks = stats.rankdata(pooled, method="average").astype(np.float64, copy=False)
+        mean_r = 0.5 * float(n1) * float(n_tot + 1)
+        obs_dev = abs(float(np.sum(ranks[:n1])) - mean_r)
+        ge = 0
+        for comb in combinations(range(n_tot), n1):
+            s_r = float(np.sum(ranks[list(comb)]))
+            if abs(s_r - mean_r) >= obs_dev - 1.0e-12:
+                ge += 1
+        return float(ge / n_comb)
+    return float(stats.mannwhitneyu(pooled[n1:], pooled[:n1], alternative="two-sided", method="auto").pvalue)
+
+
+def _iter_multinomial_group_codes(counts: Sequence[int]):
+    """Yield every distinct group-assignment vector with exact per-group sizes `counts`."""
+    n_tot = int(sum(counts))
+    k = len(counts)
+    buf = np.empty(n_tot, dtype=int)
+
+    def _rec(rem_indices: tuple[int, ...], grp_idx: int):
+        if grp_idx == k - 1:
+            buf[list(rem_indices)] = grp_idx
+            yield buf.copy()
+            return
+        c_g = int(counts[grp_idx])
+        for chosen in combinations(rem_indices, c_g):
+            buf[list(chosen)] = grp_idx
+            chosen_set = set(chosen)
+            rest = tuple(idx for idx in rem_indices if idx not in chosen_set)
+            yield from _rec(rest, grp_idx + 1)
+
+    yield from _rec(tuple(range(n_tot)), 0)
+
+
 def fit_centered_slope(xs: Sequence[float] | np.ndarray, ys: Sequence[float] | np.ndarray) -> float:
     """Least-squares slope computed on centered data (closed form, no `np.polyfit`).
 
@@ -234,6 +377,8 @@ def compute_unit_adaptation_slopes(trials_df: pd.DataFrame) -> pd.DataFrame:
         "adaptation_slope_hz_per_min",
         "last_minus_first_delta_hz",
         "own_last_minus_first_delta_hz",
+        "own_valid_trial_span",
+        "own_delta_hz_per_trial_span",
         "n_valid_trials",
     ]
     if trials_df is None or trials_df.empty:
@@ -272,8 +417,12 @@ def compute_unit_adaptation_slopes(trials_df: pd.DataFrame) -> pd.DataFrame:
             own_lmf = float(ol_v - of_v) if (np.isfinite(of_v) and np.isfinite(ol_v)) else np.nan
             if np.isfinite(own_lmf) and abs(own_lmf) <= 1.0e-12 * (abs(of_v) + abs(ol_v)):
                 own_lmf = 0.0
+            own_span = float(valid_g["trial_index"].iloc[-1] - valid_g["trial_index"].iloc[0])
+            own_rate_span = float(own_lmf / own_span) if (np.isfinite(own_lmf) and np.isfinite(own_span) and own_span > 0.0) else np.nan
         else:
             own_lmf = np.nan
+            own_span = np.nan
+            own_rate_span = np.nan
         rows.append(
             {
                 "recording_id": str(rid),
@@ -283,6 +432,8 @@ def compute_unit_adaptation_slopes(trials_df: pd.DataFrame) -> pd.DataFrame:
                 "adaptation_slope_hz_per_min": time_slope,
                 "last_minus_first_delta_hz": lmf,
                 "own_last_minus_first_delta_hz": own_lmf,
+                "own_valid_trial_span": own_span,
+                "own_delta_hz_per_trial_span": own_rate_span,
                 "n_valid_trials": int(len(valid_g)),
             }
         )
@@ -568,7 +719,13 @@ class SubjectInferenceEngine:
         if label_column is not None:
             if label_column not in df.columns:
                 raise ValueError(f"label_column {label_column!r} not in table")
-            df["analysis_label"] = df[label_column].astype(str).str.strip()
+            raw_lbl = df[label_column]
+            if raw_lbl.isna().any() or raw_lbl.fillna("").astype(str).str.strip().eq("").any():
+                raise ValueError(
+                    f"label_column {label_column!r} contains missing (NaN/None) or blank values; "
+                    "filter or impute missing labels before aggregating to inference units."
+                )
+            df["analysis_label"] = raw_lbl.astype(str).str.strip()
         else:
             df["analysis_label"] = str(default_label)
 
@@ -830,13 +987,14 @@ class SubjectInferenceEngine:
                 f"unit_assignments references unknown recording_id(s) {unknown_rids[:6]} absent from "
                 f"authoritative cohort recordings (known: {sorted(known_rids)[:10]})."
             )
+        raw_cl = df[cluster_column]
+        valid_cl_mask = raw_cl.notna() & raw_cl.fillna("").astype(str).str.strip().ne("")
+        df = df.loc[valid_cl_mask].copy()
         df[cluster_column] = df[cluster_column].astype(str).str.strip()
 
         excl_set = {str(x).strip() for x in (exclude_labels or ())}
         if clusters is None and excl_set:
-            non_excl = df.loc[~df[cluster_column].isin(excl_set)].copy()
-            if not non_excl.empty:
-                df = non_excl
+            df = df.loc[~df[cluster_column].isin(excl_set)].copy()
         elif clusters is not None and excl_set:
             explicit_set = {str(c).strip() for c in clusters}
             drop_excl = excl_set - explicit_set
@@ -980,6 +1138,21 @@ class SubjectInferenceEngine:
             if not shared_across_groups:
                 effective_design = "independent"
                 extra_caution_note = "sub_animal_unpaired_across_sessions"
+                pt_norm = {
+                    "paired_t": "welch_t",
+                    "wilcoxon": "mannwhitney_u",
+                    "wilcoxon_paired": "mannwhitney_u",
+                    "friedman_repeated": "kruskal_wallis",
+                }.get(pt_norm, pt_norm)
+
+        if is_sub_animal and "animal_id" in df.columns and len(groups) >= 2:
+            anim_counts_by_g = [
+                int(df.loc[df["group"].astype(str) == g, "animal_id"].dropna().astype(str).str.strip().replace("", np.nan).dropna().nunique())
+                for g in groups
+            ]
+            if sum(1 for c in anim_counts_by_g if c >= 2) < 2:
+                tag_low = "low_biological_animal_n"
+                extra_caution_note = f"{extra_caution_note};{tag_low}" if extra_caution_note else tag_low
 
         rows: list[dict[str, Any]] = []
         for label, sub in df.groupby("analysis_label", sort=False):
@@ -1055,7 +1228,12 @@ class SubjectInferenceEngine:
                 # so `mean_<g2> - mean_<g1>` matches `effect_size` (`paired_mean_diff`) identically!
                 row[f"n_total_{g1}"] = int(len(arrays[0]))
                 row[f"n_total_{g2}"] = int(len(arrays[1]))
-                row["n_unpaired_dropped"] = int(max(len(arrays[0]), len(arrays[1])) - n_pairs)
+                sub_2g_fin = sub.loc[
+                    sub["group"].astype(str).isin([g1, g2])
+                    & _to_finite_float_series(sub[value_column]).notna()
+                ]
+                n_unique_present_2g = int(sub_2g_fin["inference_unit_id"].astype(str).nunique())
+                row["n_unpaired_dropped"] = int(max(0, n_unique_present_2g - n_pairs))
                 for gx, vx in ((g1, v1_arr), (g2, v2_arr)):
                     row[f"n_{gx}"] = int(vx.size)
                     row[f"mean_{gx}"] = float(np.mean(vx)) if vx.size else np.nan
@@ -1073,14 +1251,21 @@ class SubjectInferenceEngine:
                 if np.isfinite(sd_d) and sd_d <= 1.0e-12 * scale_p:
                     sd_d = 0.0
                 row["cohen_dz"] = float(np.mean(diffs) / sd_d) if (np.isfinite(sd_d) and sd_d > 0) else np.nan
-                nz_all = int(np.count_nonzero(np.abs(diffs) > max(1.0e-15, 1.0e-12 * scale_p)))
-                min_rank_p = float(2.0 / (2 ** nz_all)) if nz_all >= 1 else np.nan
+                nz_tol = 1.0e-12 * scale_p if scale_p > 0.0 else 0.0
+                nz_all = int(np.count_nonzero(np.abs(diffs) > nz_tol))
+                min_rank_p = _safe_wilcoxon_min_p(nz_all)
                 if use_wilcoxon:
                     row["min_achievable_p_value"] = min_rank_p
-                    row["alpha_0p05_achievable"] = bool(np.isfinite(min_rank_p) and min_rank_p <= 0.05)
+                    row["alpha_0p05_achievable"] = bool(
+                        n_pairs >= self.minimum_n_for_test
+                        and nz_all >= self.minimum_n_for_test
+                        and np.isfinite(min_rank_p)
+                        and min_rank_p <= 0.05
+                    )
                 else:
-                    row["min_achievable_p_value"] = 0.0 if n_pairs >= 2 else np.nan
-                    row["alpha_0p05_achievable"] = bool(n_pairs >= 2)
+                    can_t_paired = bool(n_pairs >= self.minimum_n_for_test and n_pairs >= 2)
+                    row["min_achievable_p_value"] = 0.0 if can_t_paired else np.nan
+                    row["alpha_0p05_achievable"] = can_t_paired
                 if n_pairs < self.minimum_n_for_test:
                     row["primary_test"] = "wilcoxon_paired" if use_wilcoxon else "paired_t"
                     row["test_status"] = f"descriptive_underpowered_n<{self.minimum_n_for_test}"
@@ -1089,10 +1274,7 @@ class SubjectInferenceEngine:
                         nz = nz_all
                         row["primary_test"] = "wilcoxon_paired"
                         if nz >= self.minimum_n_for_test:
-                            nz_diffs = diffs[np.abs(diffs) > max(1.0e-15, 1.0e-12 * scale_p)]
-                            has_ties = len(np.unique(np.round(np.abs(nz_diffs), 12))) < len(nz_diffs)
-                            w_method = "exact" if (nz <= 15 and not has_ties) else "auto"
-                            p_v = float(stats.wilcoxon(diffs, zero_method="wilcox", method=w_method).pvalue)
+                            p_v = _exact_or_safe_wilcoxon_p(diffs, nz_tol, tie_tol=nz_tol)
                             if np.isfinite(p_v):
                                 row["p_value"] = p_v
                                 row["test_status"] = "tested"
@@ -1136,24 +1318,21 @@ class SubjectInferenceEngine:
                 ci_lo, ci_hi = _welch_diff_ci95(a2, a1)
                 row["ci95_low"] = ci_lo
                 row["ci95_high"] = ci_hi
-                rank_min_p = (
-                    float(2.0 / math.comb(len(a1) + len(a2), len(a1)))
-                    if (len(a1) >= 1 and len(a2) >= 1)
-                    else np.nan
-                )
+                rank_min_p = _safe_mwu_min_p(len(a1), len(a2))
                 row["rank_test_min_achievable_p_value"] = rank_min_p
+                can_test_2g = bool(min(len(a1), len(a2)) >= min_per_group and (len(a1) + len(a2)) >= self.minimum_n_for_test)
                 if use_mwu:
                     row["min_achievable_p_value"] = rank_min_p
-                    row["alpha_0p05_achievable"] = bool(np.isfinite(rank_min_p) and rank_min_p <= 0.05)
+                    row["alpha_0p05_achievable"] = bool(can_test_2g and np.isfinite(rank_min_p) and rank_min_p <= 0.05)
                 else:
-                    row["min_achievable_p_value"] = 0.0 if min(len(a1), len(a2)) >= 2 else np.nan
-                    row["alpha_0p05_achievable"] = bool(min(len(a1), len(a2)) >= 2)
-                if min(len(a1), len(a2)) < min_per_group or (len(a1) + len(a2)) < self.minimum_n_for_test:
+                    row["min_achievable_p_value"] = 0.0 if (can_test_2g and min(len(a1), len(a2)) >= 2) else np.nan
+                    row["alpha_0p05_achievable"] = bool(can_test_2g and min(len(a1), len(a2)) >= 2)
+                if not can_test_2g:
                     row["primary_test"] = "mannwhitney_u" if use_mwu else "welch_t"
                     row["test_status"] = f"descriptive_underpowered_n<{self.minimum_n_for_test}"
                 elif use_mwu:
                     row["primary_test"] = "mannwhitney_u"
-                    p_v = float(stats.mannwhitneyu(a2, a1, alternative="two-sided").pvalue)
+                    p_v = _exact_or_safe_mannwhitney_p(a2, a1)
                     if np.isfinite(p_v):
                         row["p_value"] = p_v
                         row["test_status"] = "tested"
@@ -1190,15 +1369,58 @@ class SubjectInferenceEngine:
                         .dropna()
                     )
                     n_complete = len(piv)
+                    for gx, ax in zip(groups, arrays):
+                        row[f"n_total_{gx}"] = int(len(ax))
+                    sub_mg_fin = sub.loc[
+                        sub["group"].astype(str).isin(groups)
+                        & _to_finite_float_series(sub[value_column]).notna()
+                    ]
+                    n_unique_present_mg = int(sub_mg_fin["inference_unit_id"].astype(str).nunique())
+                    row["n_unpaired_dropped"] = int(max(0, n_unique_present_mg - n_complete))
+                    for gx in groups:
+                        vx = piv[gx].to_numpy(float) if n_complete > 0 else np.empty(0, dtype=float)
+                        row[f"n_{gx}"] = int(vx.size)
+                        row[f"mean_{gx}"] = float(np.mean(vx)) if vx.size else np.nan
+                        row[f"median_{gx}"] = float(np.median(vx)) if vx.size else np.nan
+                        row[f"sd_{gx}"] = float(np.std(vx, ddof=1)) if vx.size >= 2 else np.nan
+                        row[f"sem_{gx}"] = float(np.std(vx, ddof=1) / math.sqrt(vx.size)) if vx.size >= 2 else np.nan
+                        row[f"iqr_{gx}"] = _iqr(vx)
                     row["n_pairs"] = int(n_complete)
                     row["primary_test"] = "friedman_repeated"
+                    row["effect_size_name"] = "kendalls_w"
+                    row["effect_size"] = np.nan
+                    k_grp = len(groups)
+                    min_f_p = _safe_friedman_min_p(k_grp, n_complete)
+                    row["min_achievable_p_value"] = min_f_p
+                    row["alpha_0p05_achievable"] = bool(
+                        n_complete >= self.minimum_n_for_test and np.isfinite(min_f_p) and min_f_p <= 0.05
+                    )
+                    chi2_v = np.nan
+                    p_v = np.nan
+                    if n_complete >= 2:
+                        mat_f = piv[groups].to_numpy(float)
+                        max_abs_f = float(np.max(np.abs(mat_f))) if mat_f.size else 0.0
+                        tol_f = 1.0e-12 * max_abs_f if max_abs_f > 0.0 else 0.0
+                        mat_fs = np.empty_like(mat_f)
+                        all_rows_const = True
+                        for ri in range(n_complete):
+                            row_s = _snap_near_ties(mat_f[ri, :], tol_f)
+                            mat_fs[ri, :] = row_s
+                            if float(np.ptp(row_s)) > tol_f:
+                                all_rows_const = False
+                        if not all_rows_const:
+                            try:
+                                f_res = stats.friedmanchisquare(*[mat_fs[:, j] for j in range(k_grp)])
+                                chi2_v = float(f_res.statistic)
+                                p_v = float(f_res.pvalue)
+                            except ValueError:
+                                chi2_v = np.nan
+                                p_v = np.nan
+                    if np.isfinite(chi2_v) and n_complete >= 1 and k_grp >= 2:
+                        row["effect_size"] = float(np.clip(chi2_v / float(n_complete * (k_grp - 1)), 0.0, 1.0))
                     if n_complete < self.minimum_n_for_test:
                         row["test_status"] = f"descriptive_underpowered_n<{self.minimum_n_for_test}"
                     else:
-                        try:
-                            p_v = float(stats.friedmanchisquare(*[piv[g].to_numpy(float) for g in groups]).pvalue)
-                        except ValueError:
-                            p_v = np.nan
                         if np.isfinite(p_v):
                             row["p_value"] = p_v
                             row["test_status"] = "tested"
@@ -1213,13 +1435,41 @@ class SubjectInferenceEngine:
                         )
                     use_kw = pt_norm in {"nonparametric", "kruskal_wallis"}
                     row["primary_test"] = "kruskal_wallis" if use_kw else "one_way_anova"
-                    if any(len(a) < min_per_group for a in arrays):
+                    ns_arr = [int(len(a)) for a in arrays]
+                    can_test_mg = bool(all(n >= min_per_group for n in ns_arr))
+                    if use_kw:
+                        if all(n >= 1 for n in ns_arr):
+                            kw_min_p = _safe_kw_min_p(ns_arr)
+                        else:
+                            kw_min_p = np.nan
+                        row["min_achievable_p_value"] = kw_min_p
+                        row["alpha_0p05_achievable"] = bool(can_test_mg and np.isfinite(kw_min_p) and kw_min_p <= 0.05)
+                    else:
+                        row["min_achievable_p_value"] = 0.0 if can_test_mg else np.nan
+                        row["alpha_0p05_achievable"] = can_test_mg
+                    if not can_test_mg:
                         row["test_status"] = f"descriptive_underpowered_per_group<{min_per_group}"
                     elif use_kw:
-                        try:
-                            p_v = float(stats.kruskal(*arrays).pvalue)
-                        except ValueError:
+                        pooled_kw = np.concatenate(arrays) if any(len(a) for a in arrays) else np.empty(0, dtype=float)
+                        max_abs_kw = float(np.max(np.abs(pooled_kw))) if pooled_kw.size else 0.0
+                        tol_kw = 1.0e-12 * max_abs_kw if max_abs_kw > 0.0 else 0.0
+                        if pooled_kw.size == 0 or float(np.ptp(pooled_kw)) <= tol_kw:
                             p_v = np.nan
+                        else:
+                            pooled_kw_s = _snap_near_ties(pooled_kw, tol_kw)
+                            if float(np.ptp(pooled_kw_s)) <= tol_kw:
+                                p_v = np.nan
+                            else:
+                                kw_snapped: list[np.ndarray] = []
+                                pos_kw = 0
+                                for a_k in arrays:
+                                    ln_k = int(len(a_k))
+                                    kw_snapped.append(pooled_kw_s[pos_kw : pos_kw + ln_k])
+                                    pos_kw += ln_k
+                                try:
+                                    p_v = float(stats.kruskal(*kw_snapped).pvalue)
+                                except ValueError:
+                                    p_v = np.nan
                         if np.isfinite(p_v):
                             row["p_value"] = p_v
                             row["test_status"] = "tested"
@@ -1261,12 +1511,15 @@ class SubjectInferenceEngine:
         group_filter: str | None = None,
         stratify_by_group: bool | None = None,
         primary_test: str = "wilcoxon_paired",
+        fdr_scope: str = "within_group",
     ) -> pd.DataFrame:
         """Within-animal paired contrasts across phases/labels with small-N gating & BH-FDR.
 
         Stratifies by `group` across BOTH `paired` and `independent` designs by default so
         distinct experimental arms (e.g. Vehicle vs. Drug) are NEVER pooled into one mixed
         test unless `stratify_by_group=False` is explicitly requested on an independent cohort.
+        `fdr_scope` controls BH-FDR family scope: `'within_group'` (default, per experimental arm)
+        or `'global'` (across all returned rows jointly).
         """
         pt_norm = str(primary_test or "wilcoxon_paired").strip().lower()
         if pt_norm not in {"wilcoxon_paired", "paired_t"}:
@@ -1274,6 +1527,9 @@ class SubjectInferenceEngine:
                 f"Unsupported primary_test={primary_test!r} in paired_contrasts; "
                 "expected 'wilcoxon_paired' or 'paired_t'."
             )
+        fdr_scope_norm = str(fdr_scope or "within_group").strip().lower()
+        if fdr_scope_norm not in {"within_group", "global"}:
+            raise ValueError(f"fdr_scope must be 'within_group' or 'global'; got {fdr_scope!r}")
         prepared, is_sub_animal, unit_level_tag = self._prepare_inference_input(inference_table)
         work = prepared.copy()
         work["inference_unit_id"] = work["inference_unit_id"].astype(str).str.strip()
@@ -1348,12 +1604,15 @@ class SubjectInferenceEngine:
                 n_pairs = len(deltas)
                 nz = int(np.count_nonzero(np.abs(deltas) > 0.0))
                 ci_lo, ci_hi = _mean_ci95(deltas)
+                scale_pc = float(np.max(np.abs(np.concatenate([ref_arr, comp_arr])))) if n_pairs > 0 else 0.0
+                sd_pc = float(np.std(deltas, ddof=1)) if n_pairs >= 2 else np.nan
+                sd_pc_tol = 1.0e-12 * scale_pc if scale_pc > 0.0 else 0.0
                 if pt_norm == "paired_t":
                     min_rank_p = 0.0 if n_pairs >= self.minimum_n_for_test else np.nan
                     if n_pairs < self.minimum_n_for_test:
                         p_val = np.nan
                         status = f"descriptive_underpowered_n<{self.minimum_n_for_test}"
-                    elif n_pairs < 2 or float(np.std(deltas, ddof=1)) <= 1e-15:
+                    elif n_pairs < 2 or not np.isfinite(sd_pc) or sd_pc <= sd_pc_tol:
                         p_val = np.nan
                         status = "not_estimable_zero_variance"
                     else:
@@ -1364,15 +1623,12 @@ class SubjectInferenceEngine:
                             p_val = np.nan
                             status = "not_estimable_zero_variance"
                 else:
-                    min_rank_p = float(2.0 / (2 ** nz)) if nz >= 1 else np.nan
+                    min_rank_p = _safe_wilcoxon_min_p(nz)
                     if nz < self.minimum_n_for_test:
                         p_val = np.nan
                         status = f"descriptive_underpowered_n<{self.minimum_n_for_test}"
                     else:
-                        nz_d = deltas[np.abs(deltas) > 0.0]
-                        has_ties = len(np.unique(np.round(np.abs(nz_d), 12))) < len(nz_d)
-                        w_method = "exact" if (nz <= 15 and not has_ties) else "auto"
-                        p_val = float(stats.wilcoxon(deltas, zero_method="wilcox", method=w_method).pvalue)
+                        p_val = _exact_or_safe_wilcoxon_p(deltas, 0.0, tie_tol=sd_pc_tol)
                         if np.isfinite(p_val):
                             status = "tested_wilcoxon_paired"
                         else:
@@ -1397,12 +1653,25 @@ class SubjectInferenceEngine:
                 )
         out = pd.DataFrame(rows)
         if not out.empty:
-            out["fdr_q_value"] = bh_fdr(out["p_value"].to_numpy(float))
-            n_tested_fam = max(1, int(out["p_value"].notna().sum()))
-            min_p_arr = pd.to_numeric(out["min_achievable_p_value"], errors="coerce").to_numpy(float)
-            out["fdr_alpha_0p05_achievable"] = [
-                bool(np.isfinite(mp) and (mp * n_tested_fam) <= 0.05) for mp in min_p_arr
-            ]
+            out["fdr_q_value"] = np.nan
+            out["fdr_alpha_0p05_achievable"] = False
+            if fdr_scope_norm == "within_group" and "group" in out.columns and out["group"].nunique(dropna=False) > 1:
+                for _, grp_idx in out.groupby("group", sort=False).groups.items():
+                    idx_list = list(grp_idx)
+                    sub_p = pd.to_numeric(out.loc[idx_list, "p_value"], errors="coerce").to_numpy(float)
+                    out.loc[idx_list, "fdr_q_value"] = bh_fdr(sub_p)
+                    n_tested_g = max(1, int(np.isfinite(sub_p).sum()))
+                    min_p_g = pd.to_numeric(out.loc[idx_list, "min_achievable_p_value"], errors="coerce").to_numpy(float)
+                    out.loc[idx_list, "fdr_alpha_0p05_achievable"] = [
+                        bool(np.isfinite(mp) and (mp * n_tested_g) <= 0.05) for mp in min_p_g
+                    ]
+            else:
+                out["fdr_q_value"] = bh_fdr(out["p_value"].to_numpy(float))
+                n_tested_fam = max(1, int(out["p_value"].notna().sum()))
+                min_p_arr = pd.to_numeric(out["min_achievable_p_value"], errors="coerce").to_numpy(float)
+                out["fdr_alpha_0p05_achievable"] = [
+                    bool(np.isfinite(mp) and (mp * n_tested_fam) <= 0.05) for mp in min_p_arr
+                ]
         return _attach_sub_animal_caution(
             out,
             is_sub_animal=is_sub_animal,
@@ -1564,18 +1833,35 @@ class SubjectInferenceEngine:
             )
         d_veh = d_veh_s.to_numpy(float)
         d_trt = d_trt_s.to_numpy(float)
+        scale_did = max(
+            float(np.max(np.abs(d_veh))) if len(d_veh) else 0.0,
+            float(np.max(np.abs(d_trt))) if len(d_trt) else 0.0,
+        )
+        op_scale_did = max(
+            float(mag_veh_s.max()) if len(mag_veh_s) else 0.0,
+            float(mag_trt_s.max()) if len(mag_trt_s) else 0.0,
+            scale_did,
+        )
+        raw_did_mean = float(np.mean(d_trt) - np.mean(d_veh)) if (len(d_veh) and len(d_trt)) else np.nan
+        did_mean_val = (
+            0.0
+            if (np.isfinite(raw_did_mean) and abs(raw_did_mean) <= 1.0e-12 * op_scale_did)
+            else raw_did_mean
+        )
         min_arm = max(3, self.minimum_n_for_test // 2)
+        sd_v = float(np.std(d_veh, ddof=1)) if len(d_veh) >= 2 else 0.0
+        sd_t = float(np.std(d_trt, ddof=1)) if len(d_trt) >= 2 else 0.0
+        is_zero_var_did = bool(
+            len(d_veh) >= 2
+            and len(d_trt) >= 2
+            and sd_v <= 1.0e-12 * op_scale_did
+            and sd_t <= 1.0e-12 * op_scale_did
+        )
         if min(len(d_veh), len(d_trt)) < min_arm or (len(d_veh) + len(d_trt)) < self.minimum_n_for_test:
             p_val = np.nan
             status = f"descriptive_underpowered_arm_n<{min_arm}"
         else:
-            scale_did = max(
-                float(np.max(np.abs(d_veh))) if len(d_veh) else 0.0,
-                float(np.max(np.abs(d_trt))) if len(d_trt) else 0.0,
-            )
-            sd_v = float(np.std(d_veh, ddof=1)) if len(d_veh) >= 2 else 0.0
-            sd_t = float(np.std(d_trt, ddof=1)) if len(d_trt) >= 2 else 0.0
-            if sd_v <= 1.0e-12 * scale_did and sd_t <= 1.0e-12 * scale_did:
+            if is_zero_var_did:
                 p_val = np.nan
                 status = "not_estimable_zero_variance"
             else:
@@ -1585,7 +1871,17 @@ class SubjectInferenceEngine:
                 else:
                     p_val = np.nan
                     status = "not_estimable_zero_variance"
-        ci_lo, ci_hi = _welch_diff_ci95(d_trt, d_veh)
+                    is_zero_var_did = True
+        ci_lo, ci_hi = (
+            (did_mean_val, did_mean_val)
+            if (is_zero_var_did and np.isfinite(did_mean_val))
+            else _welch_diff_ci95(d_trt, d_veh)
+        )
+        g_did_val = (
+            (0.0 if did_mean_val == 0.0 else np.nan)
+            if is_zero_var_did
+            else hedges_g(d_trt, d_veh)
+        )
         return _attach_sub_animal_caution(
             pd.DataFrame(
                 [
@@ -1601,11 +1897,11 @@ class SubjectInferenceEngine:
                         "n_treatment": len(d_trt),
                         "n_pairs": 0,
                         "minimum_n_for_test": int(self.minimum_n_for_test),
-                        "did_mean": float(np.mean(d_trt) - np.mean(d_veh)) if (len(d_veh) and len(d_trt)) else np.nan,
+                        "did_mean": did_mean_val,
                         "ci95_low": ci_lo,
                         "ci95_high": ci_hi,
                         "cohen_dz": np.nan,
-                        "hedges_g": hedges_g(d_trt, d_veh),
+                        "hedges_g": g_did_val,
                         "p_value": p_val,
                         "fdr_q_value": p_val,
                         "test_status": status,
@@ -2056,24 +2352,33 @@ class SubjectInferenceEngine:
                         if c_full_rank:
                             with warnings.catch_warnings(record=True) as w_rec:
                                 warnings.simplefilter("always")
-                                wt = fit.wald_test(r_mat, scalar=True)
+                                try:
+                                    wt = fit.wald_test(r_mat, scalar=True, use_f=False)
+                                except TypeError:
+                                    wt = fit.wald_test(r_mat, scalar=True)
                             rank_warn = any("rank" in str(w.message).lower() for w in w_rec)
                             df_c = getattr(wt, "df_constraints", expected_inter_df)
                             stat_v = float(np.asarray(wt.statistic).squeeze())
-                            # Finite-cluster F reference distribution for 10 <= N < 30 (prevents asymptotic chi2 inflation)
-                            if n_eff_animals < 30:
-                                df_denom = int(n_eff_animals - n_groups)
-                                if df_denom < 1:
-                                    raise RuntimeError("Insufficient cluster denominator df for finite-sample F GEE.")
-                                f_stat = max(0.0, stat_v) / float(expected_inter_df)
-                                p_v = float(stats.f.sf(f_stat, expected_inter_df, df_denom))
-                                stat_out = f_stat
-                                test_label = "animal_clustered_GEE_bias_reduced_F"
-                            else:
-                                df_denom = None
-                                p_v = float(wt.pvalue)
-                                stat_out = stat_v
-                                test_label = f"animal_clustered_GEE_{cov_t}"
+                            # Hotelling finite-cluster F reference distribution across ALL finite cluster counts:
+                            # Within-subject covariance dimension is p_within = M - 1 (equals q_df when G == 2),
+                            # and Wald chi2 W is rescaled by (df_denom / (df_cluster * q_df)) ~ F(q_df, df_denom).
+                            q_df = int(expected_inter_df)
+                            p_within = int(len(powered_levels) - 1)
+                            df_cluster = int(n_eff_animals - n_groups)
+                            df_denom = int(df_cluster - p_within + 1)
+                            if df_cluster < 1 or df_denom < 4 or q_df >= df_cluster:
+                                raise RuntimeError(
+                                    f"Insufficient residual cluster df ({df_denom}) for {q_df}-df multivariate GEE F-test; "
+                                    "falling back to animal permutation."
+                                )
+                            f_stat = max(0.0, stat_v) * float(df_denom) / float(df_cluster * q_df)
+                            p_v = float(stats.f.sf(f_stat, q_df, df_denom))
+                            stat_out = f_stat
+                            test_label = (
+                                "animal_clustered_GEE_bias_reduced_F"
+                                if cov_t == "bias_reduced"
+                                else "animal_clustered_GEE_robust_F"
+                            )
                             if (
                                 not rank_warn
                                 and int(df_c) == expected_inter_df
@@ -2085,7 +2390,7 @@ class SubjectInferenceEngine:
                                     primary_test=test_label,
                                     statistic=stat_out,
                                     p_value=p_v,
-                                    df_num=int(expected_inter_df),
+                                    df_num=q_df,
                                     df_denom=df_denom,
                                     test_status="tested",
                                 )
@@ -2093,16 +2398,22 @@ class SubjectInferenceEngine:
             except Exception:
                 pass
 
-        # True exact enumeration for 2 independent groups when C(N, n1) <= exact_max_perms
-        n_g0 = int(np.sum(g_codes == 0))
-        if n_groups == 2 and math.comb(len(g_codes), n_g0) <= exact_max_perms:
-            total_c = math.comb(len(g_codes), n_g0)
+        # True exact enumeration for independent groups whenever total multinomial assignments <= exact_max_perms
+        g_counts = [int(np.sum(g_codes == gi)) for gi in range(n_groups)]
+        total_c = math.factorial(len(g_codes)) // math.prod(math.factorial(c) for c in g_counts)
+        if total_c <= exact_max_perms:
             ge = 0
-            for comb in combinations(range(len(g_codes)), n_g0):
-                perm_codes = np.ones(len(g_codes), dtype=int)
-                perm_codes[list(comb)] = 0
-                if _interaction_stat(perm_codes, 2) >= obs - 1e-12:
-                    ge += 1
+            if n_groups == 2:
+                n_g0 = g_counts[0]
+                for comb in combinations(range(len(g_codes)), n_g0):
+                    perm_codes = np.ones(len(g_codes), dtype=int)
+                    perm_codes[list(comb)] = 0
+                    if _interaction_stat(perm_codes, 2) >= obs - 1e-12:
+                        ge += 1
+            else:
+                for perm_codes in _iter_multinomial_group_codes(g_counts):
+                    if _interaction_stat(perm_codes, n_groups) >= obs - 1e-12:
+                        ge += 1
             row.update(
                 primary_test="exact_animal_permutation_interaction",
                 statistic=obs,

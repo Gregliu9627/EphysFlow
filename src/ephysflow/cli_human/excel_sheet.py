@@ -42,11 +42,13 @@ def parse_flexible_time_spec(value: object, *, duration_s: float | None = None, 
     OpenXML date/time serial styles) so typing `05:00` in Excel never silently corrupts
     5 minutes (300 s) into 5 hours (18,000 s) or 0.20833 s!
     """
-    if isinstance(value, (_dt.time, _dt.datetime)):
+    if isinstance(value, (_dt.time, _dt.datetime, _dt.date, _dt.timedelta)):
         raise ValueError(
             f"Excel date/time-formatted cell detected ({value!r}); Excel auto-parses '05:00' as "
             "05:00:00 (5 hours = 18000 s). Format the cell as Text (e.g. '05:00' or '5m') or enter numeric seconds (300)."
         )
+    if isinstance(value, (bool, np.bool_)):
+        raise ValueError(f"Boolean value {value!r} is not a valid time specification")
     if value is None or (isinstance(value, float) and np.isnan(value)) or pd.isna(value):
         raise ValueError("Time value is missing")
     if isinstance(value, (int, float, np.integer, np.floating)):
@@ -71,12 +73,19 @@ def parse_flexible_time_spec(value: object, *, duration_s: float | None = None, 
             raise ValueError(f"Cannot resolve {text!r} without measured duration_s")
         return float(duration_s)
     if ":" in text:
-        parts = [float(p) for p in text.split(":")]
+        raw_parts = [p.strip() for p in text.split(":")]
+        if (
+            len(raw_parts) not in {2, 3}
+            or not all(re.fullmatch(r"\d+", p) for p in raw_parts[:-1])
+            or not re.fullmatch(r"\d+(?:\.\d+)?", raw_parts[-1])
+        ):
+            raise ValueError(f"Invalid MM:SS / HH:MM:SS time: {text!r}")
+        parts = [float(p) for p in raw_parts]
+        if not all(np.isfinite(p) for p in parts) or not all(p < 60.0 for p in parts[1:]):
+            raise ValueError(f"Invalid MM:SS / HH:MM:SS time: {text!r}")
         if len(parts) == 2:
             return parts[0] * 60.0 + parts[1]
-        if len(parts) == 3:
-            return parts[0] * 3600.0 + parts[1] * 60.0 + parts[2]
-        raise ValueError(f"Invalid MM:SS / HH:MM:SS time: {text!r}")
+        return parts[0] * 3600.0 + parts[1] * 60.0 + parts[2]
     m = _UNIT_RE.match(text)
     if not m:
         raise ValueError(f"Cannot parse time {text!r}")
@@ -112,9 +121,26 @@ def write_excel_workbook(path: Path, sheets: dict[str, pd.DataFrame]) -> None:
     try:
         import openpyxl  # noqa: F401
 
+        text_cols = {
+            "recording_id",
+            "animal_id",
+            "event_id",
+            "epoch_id",
+            "channel_id",
+            "event_time_s",
+            "start_time",
+            "stop_time",
+        }
         with pd.ExcelWriter(path, engine="openpyxl") as writer:
             for name, df in sheets.items():
                 df.to_excel(writer, sheet_name=name, index=False)
+                ws = writer.sheets[name]
+                for ci, col in enumerate(df.columns):
+                    if str(col) in text_cols:
+                        col_let = _col_letter(ci)
+                        ws.column_dimensions[col_let].number_format = "@"
+                        for ri in range(2, len(df) + 2):
+                            ws.cell(row=ri, column=ci + 1).number_format = "@"
         return
     except ImportError:
         pass
@@ -202,6 +228,8 @@ def write_excel_workbook(path: Path, sheets: dict[str, pd.DataFrame]) -> None:
 
 def _is_excel_datetime_format_code(code: str) -> bool:
     s = re.sub(r'"[^"]*"', "", str(code or "")).lower()
+    if re.search(r"\[(?:h+|m+|s+)\]", s):
+        return True
     s = re.sub(r"\[[^\]]*\]", "", s)
     return bool(re.search(r"(h+:\s*m+|m+:\s*s+|yy+|mm/dd|dd/mm|am/pm)", s))
 
@@ -228,7 +256,7 @@ def read_excel_workbook(path: Path) -> dict[str, pd.DataFrame]:
                         if c_idx >= len(df.columns):
                             break
                         v_raw = cell.value
-                        if isinstance(v_raw, (_dt.time, _dt.datetime)) or (
+                        if isinstance(v_raw, (_dt.time, _dt.datetime, _dt.date, _dt.timedelta)) or (
                             getattr(cell, "is_date", False) and isinstance(v_raw, (int, float))
                         ):
                             df.iat[r_idx, c_idx] = f"{_EXCEL_DATETIME_TAG}{v_raw!r}"
@@ -284,6 +312,10 @@ def read_excel_workbook(path: Path) -> dict[str, pd.DataFrame]:
                     elif ct == "s":
                         v_el = c_el.find("main:v", ns)
                         val = shared[int(v_el.text)] if (v_el is not None and v_el.text is not None) else ""
+                    elif ct == "b":
+                        v_el = c_el.find("main:v", ns)
+                        raw_b = (v_el.text or "").strip().lower() if v_el is not None else ""
+                        val = "True" if raw_b in {"1", "true"} else ("False" if raw_b in {"0", "false"} else raw_b)
                     else:
                         v_el = c_el.find("main:v", ns)
                         val = v_el.text if (v_el is not None and v_el.text is not None) else ""
@@ -309,12 +341,43 @@ def read_excel_workbook(path: Path) -> dict[str, pd.DataFrame]:
     return out
 
 
+def _cell_str(val: Any) -> str:
+    """NA-safe Excel cell-to-string helper (never raises on pd.NA or stringifies it to '<NA>')."""
+    if val is None:
+        return ""
+    try:
+        if pd.isna(val):
+            return ""
+    except (TypeError, ValueError):
+        pass
+    return str(val).strip()
+
+
+def _first_pos_float(row_s: pd.Series, *cols: str) -> float:
+    """Return the first finite positive float across candidate columns in a row (NA-safe)."""
+    for col in cols:
+        if col in row_s.index:
+            raw = row_s[col]
+            if raw is None:
+                continue
+            try:
+                if pd.isna(raw):
+                    continue
+            except (TypeError, ValueError):
+                pass
+            v = pd.to_numeric(raw, errors="coerce")
+            if pd.notna(v) and np.isfinite(float(v)) and float(v) > 0.0:
+                return float(v)
+    return float("nan")
+
+
 def _parse_group_spec_string(spec: str | None) -> dict[str, list[str]]:
     """Parse `'TT1=WB01,WB03,WB05,WB07; TT2=WB02,WB04,WB06,WB08'` into a dict."""
-    if not spec or pd.isna(spec) or not str(spec).strip():
+    s_clean = _cell_str(spec)
+    if not s_clean:
         return {}
     out: dict[str, list[str]] = {}
-    for item in str(spec).split(";"):
+    for item in s_clean.split(";"):
         chunk = item.strip()
         if not chunk:
             continue
@@ -325,13 +388,101 @@ def _parse_group_spec_string(spec: str | None) -> dict[str, list[str]]:
     return out
 
 
+def _extract_spikeglx_geometry_from_meta(meta_path: Path, *, keep_shank_id: bool = False) -> pd.DataFrame:
+    """Parse SpikeGLX `.meta` (`~snsGeomMap` + optional `~snsChanMap`) into a `Geometry` DataFrame."""
+    try:
+        kv: dict[str, str] = {}
+        for line in meta_path.read_text(encoding="utf-8", errors="ignore").splitlines():
+            if "=" in line:
+                k, v = line.split("=", 1)
+                kv[k.strip()] = v.strip()
+        geom_str = kv.get("~snsGeomMap", "")
+        if geom_str:
+            tokens = re.findall(r"\(([^)]*)\)", geom_str)
+            if not tokens:
+                return pd.DataFrame(columns=["channel_id", "x_um", "y_um"])
+            # Token 0 is probe header e.g. "(NP2013,4,250,70)" -> (part, n_shanks, shank_pitch_um, shank_width_um)
+            hdr_parts = [p.strip() for p in tokens[0].split(",")]
+            shank_pitch_um = 0.0
+            if len(hdr_parts) >= 3:
+                try:
+                    shank_pitch_um = float(hdr_parts[2])
+                except ValueError:
+                    shank_pitch_um = 0.0
+            # Infer SpikeInterface SpikeGLX stream prefix from filename (e.g., "...imec1.ap.meta" -> "imec1.ap#")
+            m_st = re.search(r"(imec\d+)\.(ap|lf)", meta_path.name, flags=re.IGNORECASE)
+            if m_st:
+                stream_prefix = f"{m_st.group(1).lower()}.{m_st.group(2).lower()}"
+                chan_tag = "LF" if m_st.group(2).lower() == "lf" else "AP"
+            else:
+                stream_prefix = "imec0.ap"
+                chan_tag = "AP"
+            # Optional `~snsChanMap` lists exact saved channel labels like "(AP0;0:0)" (token 0 is header)
+            saved_names: list[str] = []
+            chan_str = kv.get("~snsChanMap", "")
+            if chan_str:
+                c_tokens = re.findall(r"\(([^)]*)\)", chan_str)
+                for c_tok in c_tokens[1:]:
+                    cname = c_tok.split(";", 1)[0].strip()
+                    if cname:
+                        saved_names.append(cname)
+            rows: list[dict[str, Any]] = []
+            # Remaining tokens are "(shank:x_local:y:used)"
+            for ch_idx, tok in enumerate(tokens[1:]):
+                parts = [p.strip() for p in tok.split(":")]
+                if len(parts) < 3:
+                    continue
+                try:
+                    sh_id = int(float(parts[0]))
+                    x_local = float(parts[1])
+                    y_um = float(parts[2])
+                    used = int(float(parts[3])) if len(parts) >= 4 else 1
+                except ValueError:
+                    continue
+                if used == 0:
+                    continue
+                x_global = sh_id * shank_pitch_um + x_local
+                ch_label = saved_names[ch_idx] if ch_idx < len(saved_names) else f"{chan_tag}{ch_idx}"
+                rows.append(
+                    {
+                        "channel_id": f"{stream_prefix}#{ch_label}",
+                        "x_um": round(x_global, 3),
+                        "y_um": round(y_um, 3),
+                        "shank_id": sh_id,
+                    }
+                )
+            if rows:
+                df_g = pd.DataFrame(rows)
+                if not keep_shank_id and df_g["shank_id"].nunique() <= 1:
+                    df_g = df_g[["channel_id", "x_um", "y_um"]]
+                return df_g
+    except Exception:
+        pass
+    return pd.DataFrame(columns=["channel_id", "x_um", "y_um"])
+
+
+def _load_optional_sheet_table(path: str | Path | None, default_cols: list[str]) -> pd.DataFrame:
+    if path is None:
+        return pd.DataFrame(columns=default_cols)
+    p = Path(path).expanduser().resolve()
+    if not p.is_file():
+        raise FileNotFoundError(f"Optional metadata table not found: {p}")
+    if p.suffix.lower() == ".parquet":
+        return pd.read_parquet(p)
+    return pd.read_csv(p, dtype=str, keep_default_na=False)
+
+
 def init_ephys_project(
     raw_dir: str | Path,
     project_dir: str | Path,
     *,
     template: str = "evoked-psth",
-    file_glob: str = "*.plx,*.pl2,*.npy,*.bin,*.dat,*.nwb,*.rhd,*.rhs,*.edf,*.rec,*.ncs,*.ns1,*.ns2,*.ns3,*.ns4,*.ns5,*.ns6",
+    file_glob: str = "*.plx,*.pl2,*.npy,*.bin,*.dat,*.raw,*.nwb,*.rhd,*.rhs,*.edf,*.bdf,*.rec,*.ncs,*.h5,*.hdf5,*.ns1,*.ns2,*.ns3,*.ns4,*.ns5,*.ns6",
     sampling_rate_hz: float | None = None,
+    events_csv: str | Path | None = None,
+    epochs_csv: str | Path | None = None,
+    regions_csv: str | Path | None = None,
+    geometry_csv: str | Path | None = None,
     overwrite: bool = False,
 ) -> dict[str, Any]:
     """Scan raw recordings and scaffold `experiment_sheet.xlsx` + `project.yaml`."""
@@ -390,6 +541,7 @@ def init_ephys_project(
         )
         oe_dir_set = set(oe_dirs)
 
+        nlx_dirs: set[Path] = set()
         for pat in patterns:
             for cand_f in sorted(src.rglob(pat)):
                 if not cand_f.is_file():
@@ -397,9 +549,14 @@ def init_ephys_project(
                 res_f = cand_f.resolve()
                 if any(oe_r in res_f.parents for oe_r in oe_dir_set):
                     continue
+                if res_f.suffix.lower() == ".ncs":
+                    nlx_dirs.add(res_f.parent.resolve())
+                    continue
                 files.append(res_f)
 
-    discovered = sorted({*oe_dirs, *(p.resolve() for p in files if p.is_file())})
+    discovered = sorted(
+        {*oe_dirs, *(nlx_dirs if not src.is_file() else set()), *(p.resolve() for p in files if p.is_file())}
+    )
     if not discovered:
         raise ValueError(f"No recordings matching {patterns} or Open Ephys datasets found under {src}")
 
@@ -499,6 +656,9 @@ def init_ephys_project(
             {"key": "sorter_name", "value": "mountainsort5"},
             {"key": "spike_reference", "value": "none"},
             {"key": "spike_reference_scope", "value": "sorting_group"},
+            {"key": "spike_reference_local_radius_um", "value": ""},
+            {"key": "lfp_rereference_mode", "value": ""},
+            {"key": "enable_channel_mua", "value": ""},
             {"key": "tetrode_groups", "value": ""},
             {"key": "sorting_groups", "value": ""},
             {"key": "reference_groups", "value": ""},
@@ -508,13 +668,43 @@ def init_ephys_project(
         ]
     )
 
+    ev_sheet_df = (
+        _load_optional_sheet_table(events_csv, ["recording_id", "event_id", "event_name", "event_time_s"])
+        if events_csv is not None
+        else pd.DataFrame(ev_rows, columns=["recording_id", "event_id", "event_name", "event_time_s"])
+    )
+    ep_sheet_df = (
+        _load_optional_sheet_table(epochs_csv, ["recording_id", "epoch_id", "phase", "start_time", "stop_time"])
+        if epochs_csv is not None
+        else pd.DataFrame(ep_rows, columns=["recording_id", "epoch_id", "phase", "start_time", "stop_time"])
+    )
+    reg_sheet_df = _load_optional_sheet_table(regions_csv, ["recording_id", "stream_id", "channel_id", "region"])
+    if geometry_csv is not None:
+        geom_sheet_df = _load_optional_sheet_table(geometry_csv, ["channel_id", "x_um", "y_um"])
+    else:
+        geom_parts: list[pd.DataFrame] = []
+        geom_scan_files = [*files, *sglx_lfp_by_ap.values()]
+        for fp_g in geom_scan_files:
+            if fp_g.is_file() and fp_g.with_suffix(".meta").is_file():
+                cand_geom = _extract_spikeglx_geometry_from_meta(fp_g.with_suffix(".meta"), keep_shank_id=True)
+                if not cand_geom.empty:
+                    geom_parts.append(cand_geom)
+        if geom_parts:
+            geom_cat = pd.concat(geom_parts, ignore_index=True)
+            geom_cat = geom_cat.drop_duplicates(subset=["channel_id"], keep="first").reset_index(drop=True)
+            if "shank_id" in geom_cat.columns and geom_cat["shank_id"].dropna().nunique() <= 1:
+                geom_cat = geom_cat[["channel_id", "x_um", "y_um"]]
+            geom_sheet_df = geom_cat
+        else:
+            geom_sheet_df = pd.DataFrame(columns=["channel_id", "x_um", "y_um"])
+
     sheets = {
         "Recordings": pd.DataFrame(rec_rows),
         "Hardware": hw_df,
-        "Events": pd.DataFrame(ev_rows, columns=["recording_id", "event_id", "event_name", "event_time_s"]),
-        "Epochs": pd.DataFrame(ep_rows, columns=["recording_id", "epoch_id", "phase", "start_time", "stop_time"]),
-        "Regions": pd.DataFrame(columns=["recording_id", "stream_id", "channel_id", "region"]),
-        "Geometry": pd.DataFrame(columns=["channel_id", "x_um", "y_um"]),
+        "Events": ev_sheet_df,
+        "Epochs": ep_sheet_df,
+        "Regions": reg_sheet_df,
+        "Geometry": geom_sheet_df,
     }
     write_excel_workbook(sheet_path, sheets)
 
@@ -663,14 +853,14 @@ def compile_experiment_sheet(sheet_path: str | Path, metadata_dir: str | Path) -
     dur_by_rec: dict[str, float] = {}
     if not rec_df.empty and "recording_id" in rec_df.columns:
         for idx_r, row_s in rec_df.iterrows():
-            rid_s = str(row_s.get("recording_id", "")).strip()
-            d = pd.to_numeric(row_s.get("duration_s", np.nan), errors="coerce")
-            if np.isfinite(d) and float(d) > 0.0:
-                dur_by_rec[rid_s] = float(d)
+            rid_s = _cell_str(row_s.get("recording_id"))
+            d = _first_pos_float(row_s, "duration_s")
+            if np.isfinite(d) and d > 0.0:
+                dur_by_rec[rid_s] = d
                 continue
-            fp_raw = str(row_s.get("wbc_file_path") or row_s.get("file_path") or "").strip()
-            fs_v = pd.to_numeric(row_s.get("wbc_sampling_rate_hz", row_s.get("sampling_rate_hz", np.nan)), errors="coerce")
-            if fp_raw and np.isfinite(fs_v) and float(fs_v) > 0.0:
+            fp_raw = _cell_str(row_s.get("wbc_file_path")) or _cell_str(row_s.get("file_path"))
+            fs_v = _first_pos_float(row_s, "wbc_sampling_rate_hz", "sampling_rate_hz")
+            if fp_raw and np.isfinite(fs_v) and fs_v > 0.0:
                 fp_obj = Path(fp_raw)
                 if fp_obj.is_file():
                     suf = fp_obj.suffix.lower()
@@ -678,21 +868,19 @@ def compile_experiment_sheet(sheet_path: str | Path, metadata_dir: str | Path) -
                     if suf == ".npy":
                         try:
                             arr_mm = np.load(fp_obj, mmap_mode="r")
-                            inferred_dur = float(arr_mm.shape[0]) / float(fs_v)
+                            inferred_dur = float(arr_mm.shape[0]) / fs_v
                         except Exception:
                             inferred_dur = None
                     elif suf in {".bin", ".dat", ".raw"}:
-                        nch_v = pd.to_numeric(
-                            row_s.get("num_channels", row_s.get("n_channels", np.nan)), errors="coerce"
-                        )
-                        dt_s = str(row_s.get("dtype") or "").strip()
+                        nch_v = _first_pos_float(row_s, "wbc_num_channels", "wbc_n_channels", "num_channels", "n_channels")
+                        dt_s = _cell_str(row_s.get("wbc_dtype")) or _cell_str(row_s.get("dtype"))
                         if np.isfinite(nch_v) and int(nch_v) > 0 and dt_s:
                             try:
                                 itemsize = int(np.dtype(dt_s).itemsize)
                                 frame_b = int(nch_v) * itemsize
                                 fsize = int(fp_obj.stat().st_size)
                                 if frame_b > 0 and fsize > 0 and (fsize % frame_b) == 0:
-                                    inferred_dur = float(fsize // frame_b) / float(fs_v)
+                                    inferred_dur = float(fsize // frame_b) / fs_v
                             except Exception:
                                 inferred_dur = None
                     if inferred_dur is not None and np.isfinite(inferred_dur) and inferred_dur > 0.0:
@@ -713,13 +901,13 @@ def compile_experiment_sheet(sheet_path: str | Path, metadata_dir: str | Path) -
         e_col = "stop_time" if "stop_time" in ep_df.columns else "stop_s"
         ep_rows = []
         for row in ep_df.itertuples(index=False):
-            rid = str(row.recording_id).strip()
+            rid = _cell_str(getattr(row, "recording_id", ""))
             dur = dur_by_rec.get(rid)
             ep_rows.append(
                 {
                     "recording_id": rid,
-                    "epoch_id": str(getattr(row, "epoch_id", "")).strip() or f"ep_{len(ep_rows) + 1:03d}",
-                    "phase": str(row.phase).strip(),
+                    "epoch_id": _cell_str(getattr(row, "epoch_id", "")) or f"ep_{len(ep_rows) + 1:03d}",
+                    "phase": _cell_str(getattr(row, "phase", "")),
                     "start_s": parse_flexible_time_spec(getattr(row, s_col), duration_s=dur, allow_end=False),
                     "stop_s": parse_flexible_time_spec(getattr(row, e_col), duration_s=dur, allow_end=True),
                 }
@@ -751,6 +939,8 @@ def compile_experiment_sheet(sheet_path: str | Path, metadata_dir: str | Path) -
         experimental_design=design,
         recording_is_animal=rec_is_animal,
         epochs=ep_compiled if not ep_compiled.empty else None,
+        regions=reg_df if not reg_df.empty else None,
+        geometry=geom_df if not geom_df.empty else None,
         require_source_files=True,
         base_dir=sp.parent,
     )

@@ -128,14 +128,27 @@ def total_interval_duration(intervals: Sequence[tuple[float, float]]) -> float:
 
 
 def mask_times_to_intervals(times_s: np.ndarray, spans: Sequence[tuple[float, float]]) -> np.ndarray:
-    """Boolean mask selecting timestamps falling inside any half-open `[s, e)` span."""
+    """Vectorized O((N+M) log M) boolean mask selecting timestamps falling inside any half-open `[s, e)` span."""
     t = np.asarray(times_s, dtype=float)
-    keep = np.zeros(t.shape, dtype=bool)
     if t.size == 0 or not spans:
-        return keep
-    for s, e in spans:
-        keep |= (t >= float(s)) & (t < float(e))
-    return keep
+        return np.zeros(t.shape, dtype=bool)
+    merged = merge_intervals(spans)
+    if not merged:
+        return np.zeros(t.shape, dtype=bool)
+    starts = np.asarray([s for s, _ in merged], dtype=float)
+    stops = np.asarray([e for _, e in merged], dtype=float)
+    flat_t = t.ravel()
+    fin = np.isfinite(flat_t)
+    keep = np.zeros(flat_t.shape, dtype=bool)
+    if bool(fin.any()):
+        tf = flat_t[fin]
+        idx = np.searchsorted(starts, tf, side="right") - 1
+        valid_idx = idx >= 0
+        in_span = np.zeros(tf.shape, dtype=bool)
+        if bool(valid_idx.any()):
+            in_span[valid_idx] = tf[valid_idx] < stops[idx[valid_idx]]
+        keep[fin] = in_span
+    return keep.reshape(t.shape)
 
 
 def domain_masks_for_recording(
@@ -146,6 +159,7 @@ def domain_masks_for_recording(
     channel_ids: Sequence[str] | None = None,
     pad_s: float = 0.0,
     total_duration_s: float | None = None,
+    clip_start_s: float = 0.0,
 ) -> list[tuple[float, float]]:
     """Resolve merged excluded intervals for a recording, domain, and optional contact set.
 
@@ -161,7 +175,9 @@ def domain_masks_for_recording(
         return []
     df = bad_intervals.copy()
     if "recording_id" in df.columns:
-        df = df.loc[df["recording_id"].astype(str) == str(recording_id)]
+        rid_s = df["recording_id"]
+        rid_vals = rid_s.astype(object).where(rid_s.notna(), "").astype(str).str.strip()
+        df = df.loc[rid_vals == str(recording_id).strip()]
     if df.empty:
         return []
 
@@ -177,7 +193,8 @@ def domain_masks_for_recording(
         raise ValueError(f"Unsupported mask domain {domain!r}; expected WBC, LFP, or JOINT")
 
     if "stream_id" in df.columns:
-        streams = df["stream_id"].fillna("").astype(str).str.strip().str.upper()
+        st_s = df["stream_id"]
+        streams = st_s.astype(object).where(st_s.notna(), "").astype(str).str.strip().str.upper()
         streams = streams.replace({"": "GLOBAL", "NAN": "GLOBAL", "NONE": "GLOBAL"})
         df = df.loc[streams.isin(allowed_streams)]
     if df.empty:
@@ -186,18 +203,19 @@ def domain_masks_for_recording(
     ch_col = "channel_id" if "channel_id" in df.columns else ("channel_name" if "channel_name" in df.columns else None)
     if ch_col is not None and channel_ids is not None:
         wanted = {str(c).strip() for c in channel_ids}
-        ch_vals = df[ch_col].fillna("").astype(str).str.strip()
+        ch_s = df[ch_col]
+        ch_vals = ch_s.astype(object).where(ch_s.notna(), "").astype(str).str.strip()
         df = df.loc[ch_vals.eq("") | ch_vals.isin(wanted)]
     if df.empty:
         return []
 
     s_col = "start_s" if "start_s" in df.columns else "segment_start_sec"
     e_col = "stop_s" if "stop_s" in df.columns else "segment_stop_sec"
-    s_arr = pd.to_numeric(df[s_col], errors="coerce").to_numpy(float)
-    e_arr = pd.to_numeric(df[e_col], errors="coerce").to_numpy(float)
+    s_arr = pd.to_numeric(df[s_col], errors="coerce").to_numpy(dtype=float, na_value=np.nan)
+    e_arr = pd.to_numeric(df[e_col], errors="coerce").to_numpy(dtype=float, na_value=np.nan)
     if not (np.isfinite(s_arr).all() and np.isfinite(e_arr).all()):
         raise ValueError(
             f"bad_intervals for recording {recording_id!r} contains non-finite {s_col}/{e_col} values."
         )
     pairs = list(zip(s_arr, e_arr))
-    return pad_and_clip_intervals(pairs, pad_s=pad_s, clip_start_s=0.0, clip_stop_s=total_duration_s)
+    return pad_and_clip_intervals(pairs, pad_s=pad_s, clip_start_s=float(clip_start_s), clip_stop_s=total_duration_s)

@@ -49,16 +49,47 @@ from ..provenance import (
 from ..review import require_current_review
 
 
-def _resolve_lfp_mask_constituents(ch: str, bad_df: pd.DataFrame | None) -> list[str]:
-    """Resolve unipolar constituent channel ID(s) for LFP mask queries (supporting bipolar 'A-B' and hyphenated IDs)."""
+def _resolve_lfp_mask_constituents(
+    ch: str,
+    bad_df: pd.DataFrame | None,
+    *,
+    rereference_mode: str = "none",
+    all_lfp_channels: Sequence[str] | None = None,
+    geometry_df: pd.DataFrame | None = None,
+    recording_id: str | None = None,
+) -> list[str]:
+    """Resolve unipolar constituent channel ID(s) for LFP mask queries across bipolar, 1D-Laplacian, CAR, and CMR."""
     ch_s = str(ch).strip()
     if not ch_s:
         return []
+    reref_norm = str(rereference_mode or "none").strip().lower()
+    if all_lfp_channels and reref_norm in {"car", "cmr", "local_laplacian_1d"}:
+        from ..lfp import _plan_lfp_spatial_rereference
+
+        _, _, const_map, _, _ = _plan_lfp_spatial_rereference(
+            list(all_lfp_channels), mode=reref_norm, geometry_df=geometry_df, recording_id=recording_id
+        )
+        if ch_s in const_map and const_map[ch_s]:
+            return list(const_map[ch_s])
     known: set[str] = set()
     if bad_df is not None and not bad_df.empty and "channel_id" in bad_df.columns:
-        known = {str(x).strip() for x in bad_df["channel_id"].dropna().tolist() if str(x).strip()}
+        known.update(str(x).strip() for x in bad_df["channel_id"].dropna().tolist() if str(x).strip())
+    if geometry_df is not None and not geometry_df.empty and "channel_id" in geometry_df.columns:
+        if "recording_id" in geometry_df.columns and recording_id is not None:
+            gr = geometry_df["recording_id"].astype(object).where(geometry_df["recording_id"].notna(), "").astype(str).str.strip()
+            g_sub = geometry_df.loc[gr.isin({"", str(recording_id).strip()})]
+        else:
+            g_sub = geometry_df
+        known.update(str(x).strip() for x in g_sub["channel_id"].dropna().tolist() if str(x).strip())
     if "-" not in ch_s or ch_s in known:
         return [ch_s]
+    # Prefer exact split where BOTH sides are known unipolar contacts (handles hyphenated names like A-000-A-001!)
+    for idx, c in enumerate(ch_s):
+        if c == "-":
+            left = ch_s[:idx].strip()
+            right = ch_s[idx + 1 :].strip()
+            if left and right and (left in known and right in known):
+                return [left, right]
     for idx, c in enumerate(ch_s):
         if c == "-":
             left = ch_s[:idx].strip()
@@ -67,6 +98,23 @@ def _resolve_lfp_mask_constituents(ch: str, bad_df: pd.DataFrame | None) -> list
                 return [left, right]
     parts = [p.strip() for p in ch_s.split("-") if p.strip()]
     return parts or [ch_s]
+
+
+def compute_effective_qc_drift_lfp_sha256(pipeline_cfg: Mapping[str, Any]) -> str:
+    """Compute canonical SHA-256 of effective QC + drift_audit + LFP config after default inheritance."""
+    filt_cfg = pipeline_cfg.get("filtering") or {}
+    filt_spike_low = float(filt_cfg.get("spike_low_hz", 300.0))
+    eff_qc = dict(pipeline_cfg.get("qc") or {})
+    if eff_qc.get("spike_low_hz") is None:
+        eff_qc["spike_low_hz"] = filt_spike_low
+    eff_drift = dict(pipeline_cfg.get("drift_audit") or {})
+    if eff_drift.get("spike_low_hz") is None:
+        eff_drift["spike_low_hz"] = filt_spike_low
+    if eff_drift.get("mask_padding_sec") is None:
+        eff_drift["mask_padding_sec"] = float(eff_qc.get("mask_padding_sec", 0.5))
+    return canonical_json_sha256(
+        {"qc": eff_qc, "drift_audit": eff_drift, "lfp": dict(pipeline_cfg.get("lfp") or {})}
+    )
 
 
 def compute_precheck_source_bindings(
@@ -130,7 +178,7 @@ def compute_precheck_source_bindings(
             seen_paths[str(wbc_p)] = wbc_p
 
         has_sep_lfp = any(_val(row, c) != "" for c in ("lfp_file_path", "lfp_stream_id", "lfp_stream_name"))
-        lfp_raw = _val(row, "lfp_file_path", "file_path") if has_sep_lfp else wbc_raw
+        lfp_raw = (_val(row, "lfp_file_path") or wbc_raw) if has_sep_lfp else wbc_raw
         lfp_p = _resolve_src(lfp_raw)
         if lfp_p is not None and lfp_p.exists():
             seen_paths[str(lfp_p)] = lfp_p
@@ -193,7 +241,7 @@ def _record_file(root: Path, path: Path) -> dict[str, Any]:
     resolved = path.resolve()
     rel = resolved.relative_to(root.resolve())
     return {
-        "relpath": str(rel),
+        "relpath": rel.as_posix(),
         "kind": "file",
         "size_bytes": int(resolved.stat().st_size),
         "sha256": full_sha256(resolved),
@@ -450,6 +498,12 @@ class CanonicalEphysBundle:
             if "regions" in meta
             else pd.DataFrame(columns=["recording_id", "stream_id", "channel_id", "region"])
         )
+        self.geometry: pd.DataFrame = (
+            read_table(self.derivatives / meta["geometry"]["relpath"])
+            if "geometry" in meta
+            else pd.DataFrame(columns=["channel_id", "x_um", "y_um"])
+        )
+        self._table_cache: dict[tuple[str, str], pd.DataFrame] = {}
         self._entries: dict[str, dict[str, Any]] = {
             str(rid): dict(info) for rid, info in lock_payload["recordings"].items()
         }
@@ -493,31 +547,42 @@ class CanonicalEphysBundle:
         hi = min(wbc_dur, lfp_e)
         return (lo, hi) if hi > lo else (lo, lo)
 
-    def channel_qc(self, recording_id: str) -> pd.DataFrame:
-        p = self._artifact_path(recording_id, "channel_qc")
+    def _read_cached_table(self, recording_id: str, key: str) -> pd.DataFrame | None:
+        ck = (str(recording_id), str(key))
+        cached = self._table_cache.get(ck)
+        if cached is not None:
+            return cached.copy()
+        p = self._artifact_path(recording_id, key)
         if p is None or not p.is_file():
+            return None
+        df = read_table(p)
+        self._table_cache[ck] = df
+        return df.copy()
+
+    def channel_qc(self, recording_id: str) -> pd.DataFrame:
+        df = self._read_cached_table(recording_id, "channel_qc")
+        if df is None:
             raise FileNotFoundError(f"Missing channel_qc for {recording_id!r}")
-        return read_table(p)
+        return df
 
     def bad_intervals(self, recording_id: str) -> pd.DataFrame:
-        p = self._artifact_path(recording_id, "bad_intervals")
-        if p is None or not p.is_file():
+        df = self._read_cached_table(recording_id, "bad_intervals")
+        if df is None:
             raise FileNotFoundError(f"Missing bad_intervals for {recording_id!r}; refusing to assume zero artifacts.")
-        return read_table(p)
+        return df
 
     def clean_interval_map(self, recording_id: str) -> pd.DataFrame:
-        p = self._artifact_path(recording_id, "clean_interval_map")
-        if p is None or not p.is_file():
+        df = self._read_cached_table(recording_id, "clean_interval_map")
+        if df is None:
             return pd.DataFrame(
                 columns=["recording_id", "mask_key", "mask_channels", "analysis_start_s", "analysis_stop_s"]
             )
-        return read_table(p)
+        return df
 
     def curated_units(self, recording_id: str) -> pd.DataFrame:
-        p = self._artifact_path(recording_id, "curated_units")
-        if p is None or not p.is_file():
+        df = self._read_cached_table(recording_id, "curated_units")
+        if df is None:
             raise FileNotFoundError(f"Missing curated_units for {recording_id!r}")
-        df = read_table(p)
         if not df.empty:
             df["unit_key"] = df["unit_key"].astype(str)
             df["unit_id"] = df["unit_id"].astype(str)
@@ -594,6 +659,8 @@ class CanonicalEphysBundle:
                 out["notch_mode"] = str(np.asarray(npz["notch_mode"]).reshape(-1)[0]) if "notch_mode" in npz else "off"
                 out["fixed_notches_hz"] = [float(x) for x in np.asarray(npz["fixed_notches_hz"]).reshape(-1).tolist()] if "fixed_notches_hz" in npz else []
                 out["auto_notch_candidates_hz"] = [float(x) for x in np.asarray(npz["auto_notch_candidates_hz"]).reshape(-1).tolist()] if "auto_notch_candidates_hz" in npz else []
+                if "causal_nonfinite_mask" in npz:
+                    out["causal_nonfinite_mask"] = np.asarray(npz["causal_nonfinite_mask"], dtype=bool)
         return out
 
     def lfp_epoch_band_power(self, recording_id: str) -> pd.DataFrame | None:
@@ -663,7 +730,8 @@ class CanonicalEphysBundle:
             return pd.DataFrame(columns=cols)
 
         has_causal = "causal_traces_uV" in lfp_obj and lfp_obj["causal_traces_uV"] is not None
-        traces = np.asarray(lfp_obj["causal_traces_uV"] if has_causal else lfp_obj["traces_uV"], dtype=np.float64)
+        traces = np.asarray(lfp_obj["causal_traces_uV"] if has_causal else lfp_obj["traces_uV"], dtype=np.float32)
+        causal_nf_mask = lfp_obj.get("causal_nonfinite_mask") if has_causal else None
         sf = float(lfp_obj["causal_fs_hz"] if has_causal else lfp_obj["fs_hz"])
         raw_sf = float(lfp_obj.get("raw_fs_hz", sf))
         dec_step = int(lfp_obj.get("decimation_step", 1))
@@ -698,11 +766,19 @@ class CanonicalEphysBundle:
 
         bad_df = self.bad_intervals(rid)
         lfp_dom = "LFP" if self.lfp_source_domain(rid) == "LFP" else "JOINT"
-        pad_s = 0.5
+        pad_s = float(self.lock_payload.get("qc_mask_padding_sec", 0.5))
+        reref_lfp_m = str(lfp_obj.get("rereference_mode", "none") or "none")
         causal_spans_by_ch: dict[str, list[tuple[float, float]]] = {}
         if not has_causal:
             for ch in ch_ids:
-                constituents = _resolve_lfp_mask_constituents(ch, bad_df)
+                constituents = _resolve_lfp_mask_constituents(
+                    ch,
+                    bad_df,
+                    rereference_mode=reref_lfp_m,
+                    all_lfp_channels=ch_ids,
+                    geometry_df=self.geometry,
+                    recording_id=rid,
+                )
                 raw_masks = domain_masks_for_recording(
                     bad_df,
                     rid,
@@ -710,14 +786,32 @@ class CanonicalEphysBundle:
                     channel_ids=constituents,
                     pad_s=0.0,
                     total_duration_s=t0_off + dur_s,
+                    clip_start_s=min(0.0, t0_off),
                 )
                 fwd_masks = [(max(0.0, a - t0_off), min(dur_s, b - t0_off + pad_s)) for a, b in raw_masks if b > t0_off]
                 causal_spans_by_ch[ch] = subtract_intervals(0.0, dur_s, fwd_masks)
 
         rows: list[dict[str, Any]] = []
+        # Propagate causal 1 kHz artifact flags across spatially coupled contacts under CAR/CMR/local_laplacian_1d
+        # so an artifact on one contact that leaks attenuated (< 7 SD) into neighbors still masks neighbor phases!
+        reref_norm = reref_lfp_m.strip().lower()
+        causal_const_map: dict[str, list[str]] | None = None
+        causal_ch_to_idx: dict[str, int] = {str(c): idx_c for idx_c, c in enumerate(ch_ids)}
+        if has_causal and reref_norm in {"car", "cmr", "local_laplacian_1d"}:
+            if reref_norm in {"car", "cmr"}:
+                all_ch_s = [str(c) for c in ch_ids]
+                causal_const_map = {c: all_ch_s for c in all_ch_s}
+            else:
+                from ..lfp import _plan_lfp_spatial_rereference
+
+                _, _, planned_cm, _, _ = _plan_lfp_spatial_rereference(
+                    ch_ids, mode=reref_norm, geometry_df=self.geometry, recording_id=rid
+                )
+                causal_const_map = planned_cm
         # Precompute nominal pre-onset window length for causal 1 kHz artifact gating
         numtaps_est = int(round(float(filter_cycles) * sf / lo_hz)) | 1
-        extra_notch_taps = (max(31, int(round(0.20 * sf))) | 1) if (fixed_notches or auto_cands) else 0
+        n_notches_est = max(1, len(fixed_notches)) if fixed_notches else (1 if auto_cands else 0)
+        extra_notch_taps = n_notches_est * (max(31, int(round(0.20 * sf))) | 1)
         half_est = (numtaps_est + extra_notch_taps) // 2
         n_pre_est = max(int(round(6.0 * sf / lo_hz)), 2 * half_est + 64)
 
@@ -738,7 +832,17 @@ class CanonicalEphysBundle:
                             req_start_dec=req_start_dec,
                             end_dec=end_dec,
                             pad_s=pad_s,
+                            causal_nonfinite_mask=causal_nf_mask,
                         )
+                        if causal_clean_flags is not None and causal_const_map is not None:
+                            causal_clean_flags = [
+                                all(
+                                    causal_clean_flags[causal_ch_to_idx[c_raw]]
+                                    for c_raw in causal_const_map.get(str(ch_c), [str(ch_c)])
+                                    if c_raw in causal_ch_to_idx
+                                )
+                                for ch_c in ch_ids
+                            ]
             for ci, ch in enumerate(ch_ids):
                 if has_causal:
                     if causal_clean_flags is not None and not causal_clean_flags[ci]:
@@ -815,15 +919,25 @@ class CanonicalEphysBundle:
         dur_s = traces.shape[0] / sf if (sf > 0.0 and traces.ndim == 2) else 0.0
         bad_df = self.bad_intervals(rid)
         lfp_dom = "LFP" if self.lfp_source_domain(rid) == "LFP" else "JOINT"
+        reref_lfp_m = str(lfp_obj.get("rereference_mode", "none") or "none")
+        pad_s_ppc = float(self.lock_payload.get("qc_mask_padding_sec", 0.5))
         clean_lfp_by_ch: dict[str, list[tuple[float, float]]] = {}
         for ch in ch_ids:
             m = domain_masks_for_recording(
                 bad_df,
                 rid,
                 domain=lfp_dom,
-                channel_ids=_resolve_lfp_mask_constituents(ch, bad_df),
-                pad_s=0.5,
+                channel_ids=_resolve_lfp_mask_constituents(
+                    ch,
+                    bad_df,
+                    rereference_mode=reref_lfp_m,
+                    all_lfp_channels=ch_ids,
+                    geometry_df=self.geometry,
+                    recording_id=rid,
+                ),
+                pad_s=pad_s_ppc,
                 total_duration_s=t0_off + dur_s,
+                clip_start_s=min(0.0, t0_off),
             )
             clean_lfp_by_ch[ch] = subtract_intervals(t0_off, t0_off + dur_s, m)
 
@@ -848,6 +962,7 @@ class CanonicalEphysBundle:
             unit_spike_trains=self.unit_spike_trains(rid),
             curated_units_df=cur_u,
             regions_df=self.regions,
+            geometry_df=self.geometry if not self.geometry.empty else None,
             clean_spans_by_channel=clean_lfp_by_ch,
             unit_clean_spans_by_key=u_clean or None,
             bands=bands,
@@ -855,6 +970,7 @@ class CanonicalEphysBundle:
             stream_start_time_s=t0_off,
             min_spikes=int(min_spikes),
             prefer_other_channel_in_region=bool(prefer_other_channel_in_region),
+            lfp_source_domain=self.lfp_source_domain(rid),
         )
 
     def drift_summary(self, recording_id: str) -> dict[str, Any] | None:
@@ -941,10 +1057,20 @@ def freeze_canonical_bundle(
                 "QC/LFP configuration changed after the last successful `ephys precheck`. "
                 "Re-run `ephys precheck` before `ephys resume`."
             )
+    rec_eff_qd_sha = pre_extra.get("effective_qc_drift_config_sha256")
+    if rec_eff_qd_sha and pipeline_cfg is not None:
+        if compute_effective_qc_drift_lfp_sha256(pipeline_cfg) != str(rec_eff_qd_sha):
+            raise RuntimeError(
+                "Effective QC, drift_audit, or filtering.spike_low_hz configuration changed after `ephys precheck`. "
+                "Re-run `ephys precheck` before `ephys resume`."
+            )
 
     rec_df = read_table(rec_path)
     ev_df = read_table(ev_path) if ev_path.is_file() else pd.DataFrame()
     ep_df = read_table(ep_path) if ep_path.is_file() else None
+    reg_df_pre = read_table(reg_path) if reg_path.is_file() else None
+    geom_path_pre = meta_dir / "geometry.csv"
+    geom_df_pre = read_table(geom_path_pre) if geom_path_pre.is_file() else None
 
     rec_val, _, issues_df, report = validate_analysis_contracts(
         rec_df,
@@ -952,6 +1078,8 @@ def freeze_canonical_bundle(
         experimental_design=experimental_design,
         recording_is_animal=recording_is_animal,
         epochs=ep_df,
+        regions=reg_df_pre,
+        geometry=geom_df_pre,
         require_source_files=False,
     )
     if not report["valid"]:
@@ -981,9 +1109,19 @@ def freeze_canonical_bundle(
             "run `ephys precheck` before `ephys resume` so LFP spectra and QC reflect current files."
         )
 
-    # Only rewrite recordings.csv if animal_id was actually populated here (avoids mutating precheck SHA-256)
-    if not rec_val["animal_id"].astype(str).equals(rec_df["animal_id"].fillna("").astype(str)):
-        rec_val.to_csv(rec_path, index=False)
+    # Only rewrite recordings.csv if animal_id was actually populated here, and keep qc_precheck_manifest.json in sync
+    if ("animal_id" not in rec_df.columns) or not rec_val["animal_id"].astype(str).equals(rec_df["animal_id"].fillna("").astype(str)):
+        tmp_rec_p = rec_path.with_suffix(".csv.tmp")
+        rec_val.to_csv(tmp_rec_p, index=False)
+        tmp_rec_p.replace(rec_path)
+        rec_key_resolved = str(rec_path.resolve())
+        if isinstance(pre_manifest.get("input_fingerprints"), dict) and rec_key_resolved in pre_manifest["input_fingerprints"]:
+            from ..provenance import input_fingerprint as _fp_now
+
+            pre_manifest["input_fingerprints"][rec_key_resolved] = _fp_now(rec_path)
+            tmp_pm = precheck_manifest_p.with_suffix(".json.tmp")
+            tmp_pm.write_text(json.dumps(pre_manifest, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+            tmp_pm.replace(precheck_manifest_p)
 
     policy_sha = canonical_json_sha256(dict(curation_cfg))
     retained_tiers = [str(t) for t in curation_cfg.get("retained_tiers", ("strict_sua", "usable_responsive"))]
@@ -1005,12 +1143,32 @@ def freeze_canonical_bundle(
         )
     )
     pipe_resolved: dict[str, Any] = dict(pipeline_cfg) if pipeline_cfg is not None else _load_default_cfg()
+    pipe_resolved["sorting"] = dict(pipe_resolved.get("sorting") or {})
+    if "enable_channel_mua" in hw_resolved and hw_resolved["enable_channel_mua"] is not None:
+        pipe_resolved["sorting"]["enable_channel_mua"] = bool(hw_resolved["enable_channel_mua"])
     reg_df_all = read_table(reg_path) if reg_path.is_file() else pd.DataFrame()
     geom_path = meta_dir / "geometry.csv"
-    geom_xy_all: dict[str, tuple[float, float]] | None = None
-    if geom_path.is_file():
-        gdf = read_table(geom_path)
-        geom_xy_all = {str(r.channel_id): (float(r.x_um), float(r.y_um)) for r in gdf.itertuples(index=False)}
+    geom_df_all_loaded = read_table(geom_path) if geom_path.is_file() else pd.DataFrame()
+
+    def _geom_xy_for_recording(rid_g: str) -> dict[str, tuple[float, float]] | None:
+        if geom_df_all_loaded.empty or not {"channel_id", "x_um", "y_um"} <= set(geom_df_all_loaded.columns):
+            return None
+        if "recording_id" in geom_df_all_loaded.columns:
+            gr = geom_df_all_loaded["recording_id"].astype(object).where(geom_df_all_loaded["recording_id"].notna(), "").astype(str).str.strip()
+            g_srcs_r = (
+                geom_df_all_loaded.loc[gr == ""],
+                geom_df_all_loaded.loc[gr == str(rid_g).strip()],
+            )
+        else:
+            g_srcs_r = (geom_df_all_loaded,)
+        out_g: dict[str, tuple[float, float]] = {}
+        for gs in g_srcs_r:
+            for r_g in gs.itertuples(index=False):
+                cid_g = str(getattr(r_g, "channel_id", "")).strip()
+                xv_g, yv_g = float(getattr(r_g, "x_um", np.nan)), float(getattr(r_g, "y_um", np.nan))
+                if cid_g and np.isfinite(xv_g) and np.isfinite(yv_g):
+                    out_g[cid_g] = (xv_g, yv_g)
+        return out_g or None
     rec_rows_by_id = {str(r["recording_id"]): r for r in rec_val.to_dict(orient="records")}
 
     rec_entries: dict[str, dict[str, Any]] = {}
@@ -1061,13 +1219,30 @@ def freeze_canonical_bundle(
             else qc_cur_df["channel_id"].astype(str).tolist()
         )
         reg_map_cur: dict[str, str] | None = None
-        if not reg_df_all.empty:
-            sub_r = reg_df_all.loc[
-                (reg_df_all["recording_id"].fillna("").astype(str).isin({"", rid}))
-                & (reg_df_all["stream_id"].fillna("WBC").astype(str).str.upper() == "WBC")
-            ]
-            if not sub_r.empty:
-                reg_map_cur = dict(zip(sub_r["channel_id"].astype(str), sub_r["region"].astype(str)))
+        if not reg_df_all.empty and {"channel_id", "region"} <= set(reg_df_all.columns):
+            r_rid_s = (
+                reg_df_all["recording_id"].fillna("").astype(str).str.strip()
+                if "recording_id" in reg_df_all.columns
+                else pd.Series("", index=reg_df_all.index)
+            )
+            r_st_s = (
+                reg_df_all["stream_id"].fillna("").astype(str).str.strip().str.upper()
+                if "stream_id" in reg_df_all.columns
+                else pd.Series("", index=reg_df_all.index)
+            )
+            st_ok = r_st_s.isin({"", "WBC"})
+            tmp_rm: dict[str, str] = {}
+            for sub_r in (
+                reg_df_all.loc[(r_rid_s == "") & st_ok],
+                reg_df_all.loc[(r_rid_s == str(rid).strip()) & st_ok],
+            ):
+                for rr in sub_r.itertuples(index=False):
+                    c_k = str(rr.channel_id).strip()
+                    r_v = str(rr.region).strip()
+                    if c_k and r_v:
+                        tmp_rm[c_k] = r_v
+            if tmp_rm:
+                reg_map_cur = tmp_rm
         from ..sorting import compute_sorting_provenance_binding
 
         row_cur = rec_rows_by_id.get(rid, {})
@@ -1080,7 +1255,8 @@ def freeze_canonical_bundle(
             pipeline_cfg=pipe_resolved,
             input_reference_status=str(row_cur.get("wb_input_reference", "unknown")),
             region_by_channel=reg_map_cur,
-            geometry_xy=geom_xy_all,
+            geometry_xy=_geom_xy_for_recording(rid),
+            base_dir=root.parent,
         )
         for bk, label_msg in (
             ("wbc_source_path", "raw WBC recording path changed"),
@@ -1219,10 +1395,16 @@ def freeze_canonical_bundle(
                 lfp_tr_sf = float(np.asarray(npz["fs_hz"]).reshape(-1)[0])
                 lfp_tr_chs = [str(c) for c in np.asarray(npz["channel_ids"]).tolist()]
                 lfp_tr_t0 = float(np.asarray(npz["start_time_s"]).reshape(-1)[0]) if "start_time_s" in npz else 0.0
+                lfp_tr_reref = (
+                    str(np.asarray(npz["rereference_mode"]).reshape(-1)[0])
+                    if "rereference_mode" in npz
+                    else str((pre_manifest.get("extra") or {}).get("lfp_rereference_mode", "none"))
+                )
             lfp_tr_dur = lfp_tr.shape[0] / lfp_tr_sf if (lfp_tr_sf > 0.0 and lfp_tr.ndim == 2) else 0.0
             has_sep_lfp_cur = (lay.artifacts / "lfp_channel_qc_effective.parquet").is_file()
             lfp_dom_cur = "LFP" if has_sep_lfp_cur else "JOINT"
             pad_s_cur = float(pipe_resolved.get("qc", {}).get("mask_padding_sec", 0.5))
+            geom_df_all = geom_df_all_loaded
             clean_lfp_ch = {
                 ch: subtract_intervals(
                     lfp_tr_t0,
@@ -1231,9 +1413,17 @@ def freeze_canonical_bundle(
                         bad_cur_df,
                         rid,
                         domain=lfp_dom_cur,
-                        channel_ids=_resolve_lfp_mask_constituents(ch, bad_cur_df),
+                        channel_ids=_resolve_lfp_mask_constituents(
+                            ch,
+                            bad_cur_df,
+                            rereference_mode=lfp_tr_reref,
+                            all_lfp_channels=lfp_tr_chs,
+                            geometry_df=geom_df_all if not geom_df_all.empty else None,
+                            recording_id=rid,
+                        ),
                         pad_s=pad_s_cur,
                         total_duration_s=lfp_tr_t0 + lfp_tr_dur,
+                        clip_start_s=min(0.0, lfp_tr_t0),
                     ),
                 )
                 for ch in lfp_tr_chs
@@ -1258,6 +1448,7 @@ def freeze_canonical_bundle(
                         trains_cur[str(uk_s)] = np.sort(pd.to_numeric(grp_s["time_s"], errors="coerce").dropna().to_numpy(float))
             lfp_bands_cfg = pipe_resolved.get("lfp", {}).get("bands") or {}
             bands_ppc = {k: (float(v[0]), float(v[1])) for k, v in lfp_bands_cfg.items()} if isinstance(lfp_bands_cfg, dict) else None
+            geom_df_all = read_table(geom_path) if geom_path.is_file() else pd.DataFrame()
             ppc_df = _lfp_compute_spike_field_ppc(
                 lfp_tr,
                 lfp_tr_sf,
@@ -1266,12 +1457,14 @@ def freeze_canonical_bundle(
                 unit_spike_trains=trains_cur,
                 curated_units_df=cur_units_df,
                 regions_df=reg_df_all if not reg_df_all.empty else None,
+                geometry_df=geom_df_all if not geom_df_all.empty else None,
                 clean_spans_by_channel=clean_lfp_ch,
                 unit_clean_spans_by_key=u_clean_cur or None,
                 bands=bands_ppc,
                 edge_trim_sec=float(pipe_resolved.get("lfp", {}).get("edge_trim_sec", 2.0)),
                 stream_start_time_s=lfp_tr_t0,
                 min_spikes=int(pipe_resolved.get("lfp", {}).get("spike_field_min_spikes", 10)),
+                lfp_source_domain="LFP" if has_sep_lfp_cur else "WBC",
             )
             if not ppc_df.empty:
                 write_table_pair(lay.lfp, "spike_field_ppc", ppc_df)
@@ -1280,11 +1473,19 @@ def freeze_canonical_bundle(
                     stale_ppc = lay.lfp / f"spike_field_ppc{ext_p}"
                     if stale_ppc.exists():
                         stale_ppc.unlink()
-        elif ppc_p.exists() and not lfp_trace_p.is_file():
+        else:
             for ext_p in (".parquet", ".csv"):
                 stale_ppc = lay.lfp / f"spike_field_ppc{ext_p}"
                 if stale_ppc.exists():
                     stale_ppc.unlink()
+
+        mua_enabled_cur = bool((pipe_resolved.get("sorting") or {}).get("enable_channel_mua", True))
+        if not mua_enabled_cur:
+            for stale_mua_stem in ("channel_mua_spikes", "channel_mua_summary"):
+                for ext_m in (".parquet", ".csv"):
+                    stale_mua_p = lay.sorting / f"{stale_mua_stem}{ext_m}"
+                    if stale_mua_p.exists():
+                        stale_mua_p.unlink()
 
         for key, path in (
             ("waveform_templates", lay.sorting / "waveform_templates.parquet"),
@@ -1375,6 +1576,7 @@ def freeze_canonical_bundle(
         "lfp_band_algorithm_version": locked_lfp_ver,
         "lfp_band_integration_algorithm": locked_lfp_alg,
         "lfp_rereference_mode": str(pre_extra.get("lfp_rereference_mode", "none")),
+        "qc_mask_padding_sec": float((pipe_resolved.get("qc") or {}).get("mask_padding_sec", 0.5)),
         "git_commit": pipeline_git_commit(),
         "experimental_design": str(experimental_design),
         "electrode_type": str(electrode_type),
@@ -1386,7 +1588,9 @@ def freeze_canonical_bundle(
     }
     lock_file = bundle_lock_path(root).resolve()
     lock_bytes = (json.dumps(payload, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
-    lock_file.write_bytes(lock_bytes)
+    tmp_lock = lock_file.with_suffix(".json.tmp")
+    tmp_lock.write_bytes(lock_bytes)
+    tmp_lock.replace(lock_file)
     lock_fp = {"kind": "file", "size": len(lock_bytes), "sha256": hashlib.sha256(lock_bytes).hexdigest()}
     return CanonicalEphysBundle(root, payload, lock_fingerprint=lock_fp)
 
@@ -1458,11 +1662,16 @@ def load_canonical_bundle(derivatives: str | Path, *, verify_hashes: bool = True
 
 def verify_bundle_lock_status(
     derivatives: str | Path,
+    *,
+    allow_archived_raw_sources: bool = True,
 ) -> tuple[bool, str, str, CanonicalEphysBundle | None]:
     """Return `(is_valid_locked, state_label, reason, bundle_or_none)`.
 
     `state_label` is one of:
     - `'locked'`: `bundle_lock.json` exists and passes full SHA-256 + parity verification.
+      When `allow_archived_raw_sources=True` (default), raw recording files that were archived
+      off local disk AFTER locking are tolerated while any on-disk change (`'changed'`) or
+      missing/modified metadata file or `experiment_sheet.xlsx` still flags `'pending_relock'`.
     - `'pending_relock'`: `bundle_lock.json` exists on disk, OR `precheck` was re-run/interrupted,
       so current metadata/LFP/QC artifacts no longer match `bundle_lock.json` (`ephys resume` required).
     - `'unlocked'`: `bundle_lock.json` has not been created yet.
@@ -1480,8 +1689,45 @@ def verify_bundle_lock_status(
             None,
         )
     pre_mf = read_run_manifest(pre_mf_p)
-    if pre_mf is not None:
-        if stale_manifest_inputs(pre_mf_p):
+    if pre_mf is None:
+        return (
+            False,
+            "pending_relock",
+            "qc_precheck_manifest.json is unreadable or corrupted (run `ephys precheck` then `ephys resume`)",
+            None,
+        )
+    if True:
+        stale_items = stale_manifest_inputs(pre_mf_p)
+        if stale_items and allow_archived_raw_sources:
+            raw_src_paths: set[str] = set()
+            rec_binds = (pre_mf.get("extra") or {}).get("recording_source_bindings")
+            if isinstance(rec_binds, dict):
+                for rec_b in rec_binds.values():
+                    if not isinstance(rec_b, dict):
+                        continue
+                    for k_src in ("wbc_source_path", "lfp_source_path"):
+                        raw_s = str(rec_b.get(k_src) or "").strip()
+                        if raw_s:
+                            raw_src_paths.add(raw_s)
+                            try:
+                                raw_src_paths.add(str(Path(raw_s).expanduser().resolve()))
+                            except OSError:
+                                pass
+            root_prefix = str(root)
+            sheet_resolved = str((root.parent / "experiment_sheet.xlsx").resolve())
+            filtered_stale: list[dict[str, str]] = []
+            for item in stale_items:
+                p_str = str(item.get("path") or "")
+                is_archived_raw = (
+                    item.get("status") == "missing"
+                    and p_str in raw_src_paths
+                    and not p_str.startswith(root_prefix)
+                    and p_str != sheet_resolved
+                )
+                if not is_archived_raw:
+                    filtered_stale.append(item)
+            stale_items = filtered_stale
+        if stale_items:
             return (
                 False,
                 "pending_relock",

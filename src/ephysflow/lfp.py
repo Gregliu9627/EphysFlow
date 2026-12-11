@@ -51,10 +51,151 @@ def bandpass(sig1d: np.ndarray, sf: float, lo: float, hi: float, order: int = 4)
     nyq = sf / 2.0
     lo_c = max(float(lo), 1e-6)
     hi_c = min(float(hi), nyq * 0.99)
-    if not (lo_c < hi_c):
-        return np.zeros_like(sig1d, dtype=float)
+    x = np.asarray(sig1d, dtype=float)
+    if not (lo_c < hi_c) or x.size == 0:
+        return np.zeros_like(x, dtype=float)
+    if np.all(np.isfinite(x)):
+        x = x - float(np.mean(x))
+        if float(np.ptp(x)) <= 1e-12:
+            return np.zeros_like(x, dtype=float)
     sos = signal.butter(order, [lo_c / nyq, hi_c / nyq], btype="bandpass", output="sos")
-    return signal.sosfiltfilt(sos, np.asarray(sig1d, dtype=float))
+    return signal.sosfiltfilt(sos, x)
+
+
+def _plan_lfp_spatial_rereference(
+    channel_ids: Sequence[str],
+    *,
+    mode: str = "none",
+    geometry_df: pd.DataFrame | None = None,
+    recording_id: str | None = None,
+) -> tuple[list[list[int]], list[str], dict[str, list[str]], dict[str, tuple[float, float]], bool]:
+    """Build canonical shank/column 1D tracks, output channel names, and constituent maps for LFP re-referencing.
+
+    Shared by BOTH `apply_lfp_rereference` and `compute_causal_event_pre_onset_phases_from_recording` so
+    bipolar and 1D-Laplacian constituent masks always match the actual re-referenced traces bit-for-bit.
+    On staggered multi-column silicon probes (e.g. Neuropixels 1.0/2.0 where contacts share identical `y_um`
+    across staggered `x_um` columns), splits each shank into collinear per-column vertical 1D tracks so
+    adjacent bipolar and irregular-spacing 1D Laplacian operators act strictly along vertical depth!
+    """
+    ch_list = [str(c) for c in channel_ids]
+    n_ch = len(ch_list)
+    m = str(mode or "none").strip().lower()
+
+    if m in {"none", "car", "cmr"} or n_ch < 2:
+        const_map = (
+            {ch: list(ch_list) for ch in ch_list}
+            if (m in {"car", "cmr"} and n_ch >= 2)
+            else {ch: [ch] for ch in ch_list}
+        )
+        return [list(range(n_ch))], list(ch_list), const_map, {}, False
+
+    shank_groups: list[list[int]] = [list(range(n_ch))]
+    g_map: dict[str, tuple[float, float]] = {}
+    has_full_geom = False
+    if geometry_df is not None and not geometry_df.empty and {"channel_id", "y_um"} <= set(geometry_df.columns):
+        has_shank_col = "shank_id" in geometry_df.columns
+        shank_raw_map: dict[str, str] = {}
+        if "recording_id" in geometry_df.columns:
+            g_rid_s = geometry_df["recording_id"].astype(object).where(geometry_df["recording_id"].notna(), "").astype(str).str.strip()
+            g_glob = geometry_df.loc[g_rid_s == ""]
+            if recording_id is not None and str(recording_id).strip():
+                g_rec = geometry_df.loc[g_rid_s == str(recording_id).strip()]
+                g_srcs: tuple[pd.DataFrame, ...] = (g_glob, g_rec)
+            else:
+                g_non_glob = geometry_df.loc[g_rid_s != ""]
+                g_srcs = (g_non_glob, g_glob) if not g_glob.empty else (geometry_df,)
+        else:
+            g_srcs = (geometry_df,)
+        for g_src in g_srcs:
+            for r in g_src.itertuples(index=False):
+                cid = str(getattr(r, "channel_id", "")).strip()
+                y_v = float(getattr(r, "y_um", 0.0))
+                x_v = float(getattr(r, "x_um", 0.0)) if hasattr(r, "x_um") else 0.0
+                if cid and np.isfinite(y_v) and np.isfinite(x_v):
+                    g_map[cid] = (x_v, y_v)
+                    if has_shank_col:
+                        s_raw = getattr(r, "shank_id", "")
+                        s_str = "" if (s_raw is None or (isinstance(s_raw, float) and np.isnan(s_raw))) else str(s_raw).strip()
+                        if s_str:
+                            shank_raw_map[cid] = s_str
+        if all(c in g_map for c in ch_list):
+            has_full_geom = True
+            if has_shank_col and all(c in shank_raw_map for c in ch_list):
+                by_shank: dict[str, list[int]] = {}
+                for idx, cid in enumerate(ch_list):
+                    by_shank.setdefault(shank_raw_map[cid], []).append(idx)
+                raw_shanks = [
+                    sorted(idxs, key=lambda i: (g_map[ch_list[i]][1], g_map[ch_list[i]][0], i))
+                    for _, idxs in sorted(by_shank.items(), key=lambda kv: (min(g_map[ch_list[i]][0] for i in kv[1]), kv[0]))
+                ]
+            else:
+                x_sorted = sorted(range(n_ch), key=lambda i: (g_map[ch_list[i]][0], g_map[ch_list[i]][1], i))
+                clusters: list[list[int]] = []
+                for idx in x_sorted:
+                    x_cur = g_map[ch_list[idx]][0]
+                    if not clusters or (x_cur - g_map[ch_list[clusters[-1][-1]]][0]) > 100.0:
+                        clusters.append([idx])
+                    else:
+                        clusters[-1].append(idx)
+                raw_shanks = [
+                    sorted(grp, key=lambda i: (g_map[ch_list[i]][1], g_map[ch_list[i]][0], i))
+                    for grp in clusters
+                ]
+
+            shank_groups = []
+            for grp in raw_shanks:
+                by_x: dict[float, list[int]] = {}
+                for idx in grp:
+                    x_q = round(g_map[ch_list[idx]][0], 1)
+                    by_x.setdefault(x_q, []).append(idx)
+                y_vals = [round(g_map[ch_list[idx]][1], 3) for idx in grp]
+                has_dup_y = len(set(y_vals)) < len(grp)
+                multi_col = len(by_x) >= 2 and (has_dup_y or all(len(v) >= 2 for v in by_x.values()))
+                if multi_col:
+                    for x_q in sorted(by_x.keys()):
+                        col_idxs = sorted(by_x[x_q], key=lambda i: (g_map[ch_list[i]][1], i))
+                        shank_groups.append(col_idxs)
+                else:
+                    shank_groups.append(grp)
+
+    if m == "bipolar_adjacent":
+        out_names: list[str] = []
+        const_map: dict[str, list[str]] = {}
+        pair_tracks: list[list[int]] = []
+        for grp in shank_groups:
+            if len(grp) < 2:
+                continue
+            max_dy_allowed = float("inf")
+            if has_full_geom and len(grp) >= 4:
+                dys = [abs(g_map[ch_list[grp[k + 1]]][1] - g_map[ch_list[grp[k]]][1]) for k in range(len(grp) - 1)]
+                pos_dys = [d for d in dys if d > 1e-9]
+                if pos_dys:
+                    med_dy = float(np.median(pos_dys))
+                    if med_dy > 0.0:
+                        max_dy_allowed = 5.0 * med_dy
+            for k in range(len(grp) - 1):
+                i0, i1 = grp[k], grp[k + 1]
+                if has_full_geom and abs(g_map[ch_list[i1]][1] - g_map[ch_list[i0]][1]) > max_dy_allowed:
+                    continue
+                nm = f"{ch_list[i0]}-{ch_list[i1]}"
+                out_names.append(nm)
+                const_map[nm] = [ch_list[i0], ch_list[i1]]
+                pair_tracks.append([i0, i1])
+        return pair_tracks, out_names, const_map, g_map, has_full_geom
+
+    const_map_lap: dict[str, list[str]] = {}
+    for grp in shank_groups:
+        if len(grp) == 1:
+            const_map_lap[ch_list[grp[0]]] = [ch_list[grp[0]]]
+            continue
+        for pos, idx in enumerate(grp):
+            if pos == 0:
+                const_map_lap[ch_list[idx]] = [ch_list[idx], ch_list[grp[1]]]
+            elif pos == len(grp) - 1:
+                const_map_lap[ch_list[idx]] = [ch_list[idx], ch_list[grp[-2]]]
+            else:
+                const_map_lap[ch_list[idx]] = [ch_list[grp[pos - 1]], ch_list[idx], ch_list[grp[pos + 1]]]
+    return shank_groups, list(ch_list), const_map_lap, g_map, has_full_geom
 
 
 def apply_lfp_rereference(
@@ -64,6 +205,7 @@ def apply_lfp_rereference(
     mode: str = "none",
     geometry_df: pd.DataFrame | None = None,
     lfp_input_reference: str = "hardware_native",
+    recording_id: str | None = None,
 ) -> tuple[np.ndarray, list[str], dict[str, Any]]:
     """Explicit LFP spatial re-referencing (`none`, `car`, `cmr`, `bipolar_adjacent`, `local_laplacian_1d`)."""
     arr = np.asarray(lfp_2d, dtype=np.float32)
@@ -85,10 +227,16 @@ def apply_lfp_rereference(
         }
 
     if m == "car":
-        tot = np.nansum(arr.astype(np.float64), axis=1, keepdims=True)
-        cnt = np.sum(np.isfinite(arr), axis=1, keepdims=True)
-        ref = np.where(cnt > 1, (tot - np.where(np.isfinite(arr), arr, 0.0)) / np.maximum(cnt - 1, 1), 0.0)
-        return (arr - ref.astype(np.float32)), ch_list, {
+        out = np.empty_like(arr, dtype=np.float32)
+        tot = np.nansum(arr, axis=1, dtype=np.float64)
+        cnt = np.sum(np.isfinite(arr), axis=1)
+        denom = np.maximum(cnt - 1, 1)
+        for ci in range(n_ch):
+            col = arr[:, ci]
+            fin_c = np.isfinite(col)
+            ref_c = np.where(cnt > 1, (tot - np.where(fin_c, col, 0.0)) / denom, 0.0)
+            out[:, ci] = np.where(fin_c, col - ref_c.astype(np.float32), np.nan)
+        return out, ch_list, {
             "rereference_mode": m,
             "lfp_input_reference": in_ref,
             "volume_conduction_risk": "mitigated",
@@ -98,12 +246,15 @@ def apply_lfp_rereference(
     if m == "cmr":
         from .reference import _leave_one_out_group_median
 
-        if np.isfinite(arr).all():
-            work = arr.astype(np.float32, copy=False)
-        else:
-            work = np.where(np.isfinite(arr), arr, 0.0).astype(np.float32)
-        ref = _leave_one_out_group_median(work)
-        out = np.where(np.isfinite(arr), arr - ref, np.nan).astype(np.float32)
+        work = arr.astype(np.float32, copy=False)
+        out = np.empty_like(work, dtype=np.float32)
+        t_blk = max(1024, 8_000_000 // max(1, n_ch))
+        for t0_b in range(0, work.shape[0], t_blk):
+            t1_b = min(work.shape[0], t0_b + t_blk)
+            blk = work[t0_b:t1_b, :]
+            ref_b = _leave_one_out_group_median(blk)
+            ref_safe_b = np.where(np.isfinite(ref_b), ref_b, np.float32(0.0))
+            out[t0_b:t1_b, :] = np.where(np.isfinite(blk), blk - ref_safe_b, np.nan)
         return out, ch_list, {
             "rereference_mode": m,
             "lfp_input_reference": in_ref,
@@ -111,26 +262,12 @@ def apply_lfp_rereference(
             "n_channels_out": n_ch,
         }
 
-    # Order contacts by physical depth (y_um, x_um) when geometry is available for bipolar/Laplacian
-    order = list(range(n_ch))
-    if geometry_df is not None and not geometry_df.empty and {"channel_id", "y_um"} <= set(geometry_df.columns):
-        g_map = {}
-        for r in geometry_df.itertuples(index=False):
-            cid = str(getattr(r, "channel_id", "")).strip()
-            y_v = float(getattr(r, "y_um", 0.0))
-            x_v = float(getattr(r, "x_um", 0.0)) if hasattr(r, "x_um") else 0.0
-            if cid and np.isfinite(y_v):
-                g_map[cid] = (x_v, y_v)
-        if all(c in g_map for c in ch_list):
-            order = sorted(range(n_ch), key=lambda idx: (g_map[ch_list[idx]][0], g_map[ch_list[idx]][1], idx))
+    tracks, out_names, _, g_map, has_full_geom = _plan_lfp_spatial_rereference(
+        ch_list, mode=m, geometry_df=geometry_df, recording_id=recording_id
+    )
 
     if m == "bipolar_adjacent":
-        out_cols: list[np.ndarray] = []
-        out_names: list[str] = []
-        for k in range(len(order) - 1):
-            i0, i1 = order[k], order[k + 1]
-            out_cols.append((arr[:, i0] - arr[:, i1]).astype(np.float32))
-            out_names.append(f"{ch_list[i0]}-{ch_list[i1]}")
+        out_cols = [(arr[:, pair[0]] - arr[:, pair[1]]).astype(np.float32) for pair in tracks]
         out_arr = np.column_stack(out_cols) if out_cols else np.empty((arr.shape[0], 0), dtype=np.float32)
         return out_arr, out_names, {
             "rereference_mode": m,
@@ -139,15 +276,39 @@ def apply_lfp_rereference(
             "n_channels_out": len(out_names),
         }
 
-    # local_laplacian_1d: x_i - 0.5*(x_{i-1} + x_{i+1}) (edge contacts use nearest neighbor difference)
     out = np.empty_like(arr, dtype=np.float32)
-    for pos, idx in enumerate(order):
-        if pos == 0:
-            out[:, idx] = arr[:, idx] - arr[:, order[1]]
-        elif pos == len(order) - 1:
-            out[:, idx] = arr[:, idx] - arr[:, order[-2]]
-        else:
-            out[:, idx] = arr[:, idx] - 0.5 * (arr[:, order[pos - 1]] + arr[:, order[pos + 1]])
+    for grp in tracks:
+        if len(grp) == 1:
+            out[:, grp[0]] = arr[:, grp[0]]
+            continue
+        for pos, idx in enumerate(grp):
+            if pos == 0:
+                out[:, idx] = arr[:, idx] - arr[:, grp[1]]
+            elif pos == len(grp) - 1:
+                out[:, idx] = arr[:, idx] - arr[:, grp[-2]]
+            else:
+                prev_idx = grp[pos - 1]
+                next_idx = grp[pos + 1]
+                if has_full_geom:
+                    x_p, y_p = g_map[ch_list[prev_idx]]
+                    x_c, y_c = g_map[ch_list[idx]]
+                    x_n, y_n = g_map[ch_list[next_idx]]
+                    h_minus = abs(y_c - y_p)
+                    h_plus = abs(y_n - y_c)
+                    if h_minus <= 1e-9 or h_plus <= 1e-9:
+                        h_minus = math.hypot(x_c - x_p, y_c - y_p)
+                        h_plus = math.hypot(x_n - x_c, y_n - y_c)
+                    h_sum = h_minus + h_plus
+                    if h_sum > 1e-9:
+                        w_prev = np.float32(h_plus / h_sum)
+                        w_next = np.float32(h_minus / h_sum)
+                    else:
+                        w_prev = np.float32(0.5)
+                        w_next = np.float32(0.5)
+                else:
+                    w_prev = np.float32(0.5)
+                    w_next = np.float32(0.5)
+                out[:, idx] = arr[:, idx] - (w_prev * arr[:, prev_idx] + w_next * arr[:, next_idx])
     return out, ch_list, {
         "rereference_mode": m,
         "lfp_input_reference": in_ref,
@@ -698,8 +859,8 @@ def modulation_index_from_profile(mean_amp: np.ndarray) -> float:
     return float((math.log(n_bins) - h) / math.log(n_bins))
 
 
-def pairwise_coupling_by_band(
-    lfp_2d: np.ndarray,
+def pairwise_coupling_by_band_multi_span(
+    lfp_segments: Sequence[np.ndarray],
     sf: float,
     channel_names: Sequence[str],
     bands: Mapping[str, tuple[float, float]],
@@ -707,107 +868,101 @@ def pairwise_coupling_by_band(
     nperseg_sec: float = 2.0,
     edge_trim_sec: float = 2.0,
     volume_conduction_risk: str = "unspecified",
+    pair_indices: tuple[np.ndarray, np.ndarray] | None = None,
 ) -> list[dict[str, Any]]:
-    """Vectorized O(C) precomputed coherence, |Im(coherency)|, debiased WPLI, PLV, PPC, AEC & orthogonalized AEC."""
-    lfp = np.asarray(lfp_2d, dtype=np.float32)
-    if lfp.ndim != 2:
+    """Pooled multi-span vectorized O(C) coherence, |Im(coherency)|, debiased WPLI, PLV, PPC, AEC & Hipp oAEC.
+
+    Computes STFT segments and edge-trimmed analytic signals independently inside each clean contiguous span
+    (zero cross-gap leakage), then POOLS segments/phasors across all clean spans before computing coupling
+    magnitudes — eliminating the O(1/K_s) short-span positive bias on fragmented recordings!
+    """
+    segs = [np.asarray(s, dtype=np.float32) for s in lfp_segments if s is not None and np.asarray(s).ndim == 2 and np.asarray(s).shape[0] > 0]
+    if not segs:
         return []
-    n_samples, n_ch = lfp.shape
-    nperseg = min(n_samples, max(64, int(round(nperseg_sec * sf))))
+    n_ch = int(segs[0].shape[1])
+    if n_ch < 2 or any(int(s.shape[1]) != n_ch for s in segs):
+        return []
+    max_len = max(int(s.shape[0]) for s in segs)
+    nperseg = min(max_len, max(64, int(round(nperseg_sec * sf))))
     noverlap = nperseg // 2
-    step = max(1, nperseg - noverlap)
-    n_welch_segments = ((n_samples - nperseg) // step + 1) if n_samples >= nperseg else 0
-    has_valid_coherence = n_welch_segments >= 2
     trim = int(round(float(edge_trim_sec) * sf))
-    has_trim_interior = n_samples > 2 * trim + 32
-    if n_ch < 2 or nperseg < 16 or n_welch_segments < 1:
+    if nperseg < 16:
         return []
 
-    # 1. Precompute per-channel STFT ONCE (O(C) instead of O(C^2) csd/welch calls!)
-    # Matches scipy.signal.welch / csd Hann-windowed detrended segments.
     win = signal.windows.hann(nperseg, sym=False).astype(np.float64)
-    # Build (n_freqs, n_segs, n_ch) complex64 STFT
-    f, _, Zxx = signal.stft(
-        lfp.astype(np.float64, copy=False),
-        fs=sf,
-        window=win,
-        nperseg=nperseg,
-        noverlap=noverlap,
-        detrend="constant",
-        boundary=None,
-        padded=False,
-        axis=0,
-    )
-    # Zxx shape from axis=0 is (n_freqs, n_ch, n_segs) -> transpose to (n_freqs, n_segs, n_ch)
-    S = np.transpose(Zxx, (0, 2, 1)).astype(np.complex64, copy=False)
+    stft_parts: list[np.ndarray] = []
+    f_ref: np.ndarray | None = None
+    sel_union: np.ndarray | None = None
+    covered_bands: list[tuple[str, float, float, np.ndarray]] = []
+    segs_ct: list[np.ndarray] = []
+    for seg in segs:
+        if not np.all(np.isfinite(seg)):
+            continue
+        seg_ct32 = np.ascontiguousarray(seg.T, dtype=np.float32)
+        segs_ct.append(seg_ct32)
+        if seg.shape[0] < nperseg:
+            continue
+        f_s, _, Zxx = signal.stft(
+            seg_ct32.astype(np.float64, copy=False),
+            fs=sf,
+            window=win,
+            nperseg=nperseg,
+            noverlap=noverlap,
+            detrend="constant",
+            boundary=None,
+            padded=False,
+            axis=-1,
+        )
+        if Zxx.shape[2] >= 1:
+            if f_ref is None:
+                f_min_c = float(f_s[0]) if f_s.size else np.nan
+                f_max_c = float(f_s[-1]) if f_s.size else np.nan
+                f_tol_c = 1.0e-9 * max(1.0, abs(f_max_c)) if np.isfinite(f_max_c) else 0.0
+                sel_u = np.zeros(f_s.shape, dtype=bool)
+                raw_cov: list[tuple[str, float, float]] = []
+                for band, (lo, hi) in bands.items():
+                    if not (f_s.size >= 2 and float(lo) >= f_min_c - f_tol_c and float(hi) <= f_max_c + f_tol_c):
+                        continue
+                    sel_b = (f_s >= float(lo)) & (f_s < float(hi))
+                    if sel_b.any():
+                        sel_u |= sel_b
+                        raw_cov.append((str(band), float(lo), float(hi)))
+                if not raw_cov or not sel_u.any():
+                    return []
+                sel_union = sel_u
+                f_ref = f_s[sel_union]
+                covered_bands = [
+                    (b_nm, lo_b, hi_b, (f_ref >= lo_b) & (f_ref < hi_b))
+                    for b_nm, lo_b, hi_b in raw_cov
+                ]
+            stft_parts.append(np.transpose(Zxx[:, sel_union, :], (1, 2, 0)).astype(np.complex64, copy=False))
+    if not stft_parts or f_ref is None or not covered_bands:
+        return []
+    S = np.concatenate(stft_parts, axis=1)
+    del stft_parts
+    f = f_ref
     n_segs_eff = int(S.shape[1])
     has_valid_coherence = n_segs_eff >= 2
-    f_min_c = float(f[0]) if f.size else np.nan
-    f_max_c = float(f[-1]) if f.size else np.nan
-    f_tol_c = 1.0e-9 * max(1.0, abs(f_max_c)) if np.isfinite(f_max_c) else 0.0
 
-    # Per-channel auto-power per frequency: (n_freqs, n_ch)
-    P_auto = np.mean(np.abs(S) ** 2, axis=1, dtype=np.float64)
+    P_auto = np.mean(
+        S.real.astype(np.float64) ** 2 + S.imag.astype(np.float64) ** 2,
+        axis=1,
+    )
 
-    # 2. Precompute per-channel analytic signals ONCE per band using next_fast_len FFT (zero Bluestein blowup!)
     nyq = sf / 2.0
     nyq_ok = {b: (0.0 < float(lo) < float(hi) < 0.95 * nyq) for b, (lo, hi) in bands.items()}
-    covered_bands: list[tuple[str, float, float, np.ndarray]] = []
-    for band, (lo, hi) in bands.items():
-        if not (f.size >= 2 and float(lo) >= f_min_c - f_tol_c and float(hi) <= f_max_c + f_tol_c):
-            continue
-        sel = (f >= float(lo)) & (f < float(hi))
-        if sel.any():
-            covered_bands.append((str(band), float(lo), float(hi), sel))
-    if not covered_bands:
-        return []
 
-    n_fft = int(sp_fft.next_fast_len(n_samples))
-    sl = slice(trim, n_samples - trim) if trim > 0 else slice(None)
-    n_trim = (n_samples - 2 * trim) if has_trim_interior else 0
-    # Pre-split trimmed analytic signals into non-overlapping 1 s windows for unbiased PPC
-    ppc_win_n = max(16, int(round(1.0 * sf)))
-    n_ppc_wins = (n_trim // ppc_win_n) if has_trim_interior else 0
-
-    # Matrices per band: PLV, PPC, AEC, Orth-AEC across all (i, j) pairs
-    band_Z: dict[str, np.ndarray] = {}
-    band_U: dict[str, np.ndarray] = {}
-    band_env: dict[str, np.ndarray] = {}
-    band_plv_mat: dict[str, np.ndarray] = {}
-    band_aec_mat: dict[str, np.ndarray] = {}
-    if has_trim_interior:
-        lfp_f64 = lfp.astype(np.float64, copy=False)
-        for band, lo, hi, _ in covered_bands:
-            if not nyq_ok[band]:
-                continue
-            sos = signal.butter(4, [max(lo, 1e-6) / nyq, min(hi, nyq * 0.99) / nyq], btype="bandpass", output="sos")
-            bp_all = signal.sosfiltfilt(sos, lfp_f64, axis=0)
-            ana_all = signal.hilbert(bp_all, N=n_fft, axis=0)[:n_samples, :][sl, :]
-            Z_b = ana_all.astype(np.complex64, copy=False)
-            amp_b = np.abs(Z_b).astype(np.float32, copy=False)
-            u_b = np.divide(Z_b, np.maximum(amp_b, 1e-12), dtype=np.complex64)
-            band_Z[band] = Z_b
-            band_U[band] = u_b
-            band_env[band] = amp_b
-            # Vectorized PLV matrix via single BLAS GEMM: |(U^H @ U) / n_trim|
-            plv_m = np.abs((u_b.conj().T @ u_b) / float(n_trim))
-            band_plv_mat[band] = np.clip(plv_m.astype(np.float64), 0.0, 1.0)
-            # Vectorized AEC matrix via single BLAS GEMM on z-scored envelopes
-            e_mean = np.mean(amp_b, axis=0, keepdims=True, dtype=np.float64)
-            e_c = amp_b.astype(np.float64) - e_mean
-            e_std = np.sqrt(np.mean(e_c ** 2, axis=0, keepdims=True))
-            valid_e = e_std > 1e-12
-            e_z = np.divide(e_c, np.where(valid_e, e_std, 1.0))
-            aec_m = (e_z.T @ e_z) / float(n_trim)
-            aec_m = np.where(valid_e.T & valid_e, np.clip(aec_m, -1.0, 1.0), np.nan)
-            band_aec_mat[band] = aec_m
-
-    # Precompute pair index arrays
-    ii_arr, jj_arr = np.triu_indices(n_ch, k=1)
+    if pair_indices is not None:
+        ii_arr = np.asarray(pair_indices[0], dtype=np.intp)
+        jj_arr = np.asarray(pair_indices[1], dtype=np.intp)
+    else:
+        ii_arr, jj_arr = np.triu_indices(n_ch, k=1)
     n_pairs = int(ii_arr.size)
-
-    # 3. Compute coherence, |Im(coherency)|, and debiased WPLI per band in vectorized blocks
+    if n_pairs == 0:
+        return []
+    use_sparse_pair_ppc = bool(pair_indices is not None and n_pairs < max(1, (n_ch * (n_ch - 1)) // 4))
     eps32 = float(np.finfo(np.float32).eps)
+
     coh_by_band: dict[str, np.ndarray] = {}
     icoh_by_band: dict[str, np.ndarray] = {}
     wpli_by_band: dict[str, np.ndarray] = {}
@@ -817,25 +972,28 @@ def pairwise_coupling_by_band(
             icoh_by_band[band] = np.full(n_pairs, np.nan, dtype=np.float64)
             wpli_by_band[band] = np.full(n_pairs, np.nan, dtype=np.float64)
             continue
-        S_b = S[sel, :, :]  # (nf_b, n_segs, n_ch)
-        Pa_b = P_auto[sel, :]  # (nf_b, n_ch)
-        # Process pairs in chunks of 1024 to bound peak memory even on 384 channels (73,536 pairs)
+        S_b = S[sel, :, :]
+        Pa_b = P_auto[sel, :]
         coh_v = np.empty(n_pairs, dtype=np.float64)
         icoh_v = np.empty(n_pairs, dtype=np.float64)
         wpli_v = np.empty(n_pairs, dtype=np.float64)
-        blk = 1024
+        blk = max(1, min(1024, 4_000_000 // max(1, int(S_b.shape[0]) * n_segs_eff)))
         for p0 in range(0, n_pairs, blk):
             p1 = min(n_pairs, p0 + blk)
             bi = ii_arr[p0:p1]
             bj = jj_arr[p0:p1]
-            # Cross-spectrum per segment: S_i * conj(S_j), shape (nf_b, n_segs, p_blk)
             cxy_seg = S_b[:, :, bi] * np.conj(S_b[:, :, bj])
-            pxy = np.mean(cxy_seg, axis=1, dtype=np.complex128)  # (nf_b, p_blk)
-            denom = np.sqrt(np.clip(Pa_b[:, bi] * Pa_b[:, bj], 1e-300, None))
-            cohy = pxy / denom
-            coh_v[p0:p1] = np.nanmean(np.abs(cohy) ** 2, axis=0)
-            icoh_v[p0:p1] = np.nanmean(np.abs(np.imag(cohy)), axis=0)
-            # Vinck et al. (2011) debiased WPLI across STFT segments with relative float32 collinearity floor
+            pxy = np.mean(cxy_seg, axis=1, dtype=np.complex128)
+            valid_pair_pow = (Pa_b[:, bi] > 1e-30) & (Pa_b[:, bj] > 1e-30)
+            denom = np.sqrt(np.where(valid_pair_pow, Pa_b[:, bi] * Pa_b[:, bj], 1.0))
+            cohy = np.where(valid_pair_pow, pxy / denom, np.nan + 0j)
+            coh_bins = np.where(valid_pair_pow, np.clip(np.abs(cohy) ** 2, 0.0, 1.0), np.nan)
+            icoh_bins = np.where(valid_pair_pow, np.clip(np.abs(np.imag(cohy)), 0.0, 1.0), np.nan)
+            has_fin_c = np.any(valid_pair_pow, axis=0)
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", RuntimeWarning)
+                coh_v[p0:p1] = np.where(has_fin_c, np.nanmean(coh_bins, axis=0), np.nan)
+                icoh_v[p0:p1] = np.where(has_fin_c, np.nanmean(icoh_bins, axis=0), np.nan)
             im_seg = np.imag(cxy_seg).astype(np.float64, copy=False)
             sum_mag = np.sum(np.abs(cxy_seg).astype(np.float64, copy=False), axis=1)
             sum_im = np.sum(im_seg, axis=1)
@@ -843,8 +1001,10 @@ def pairwise_coupling_by_band(
             sum_sq = np.sum(im_seg ** 2, axis=1)
             w_num = (sum_im ** 2) - sum_sq
             w_den = (sum_abs ** 2) - sum_sq
-            valid_pow = sum_mag > 1e-15
-            rel_w_floor = np.maximum(1e-30, (64.0 * eps32 * sum_mag) ** 2)
+            peak_mag = np.max(sum_mag, axis=0, keepdims=True)
+            valid_pow = valid_pair_pow & (sum_mag > 1e-15) & (sum_mag >= 1e-6 * peak_mag)
+            sum_mag_ref = np.maximum(sum_mag, 1e-4 * peak_mag)
+            rel_w_floor = np.maximum(1e-30, (64.0 * eps32 * sum_mag_ref) ** 2)
             with np.errstate(divide="ignore", invalid="ignore"):
                 wpli_f = np.where(
                     ~valid_pow,
@@ -858,78 +1018,192 @@ def pairwise_coupling_by_band(
         coh_by_band[band] = coh_v
         icoh_by_band[band] = icoh_v
         wpli_by_band[band] = wpli_v
+    del S, P_auto
 
-    # 4. Compute unbiased PPC and Hipp-orthogonalized AEC per band in vectorized blocks
+    trim_segs_ct = [s_ct for s_ct in segs_ct if s_ct.shape[1] > 2 * trim + 32]
+    ppc_win_n = max(16, int(round(1.0 * sf)))
+    env_stride = max(1, int(round(sf / 100.0)))
+    ch_blk_hilb = 32
+
+    plv_by_band: dict[str, np.ndarray] = {}
+    aec_by_band: dict[str, np.ndarray] = {}
     ppc_by_band: dict[str, np.ndarray] = {}
     oaec_by_band: dict[str, np.ndarray] = {}
-    for band, _, _, _ in covered_bands:
-        if not (has_trim_interior and band in band_Z):
+    for band, lo, hi, _ in covered_bands:
+        if not (trim_segs_ct and nyq_ok[band]):
+            plv_by_band[band] = np.full(n_pairs, np.nan, dtype=np.float64)
+            aec_by_band[band] = np.full(n_pairs, np.nan, dtype=np.float64)
             ppc_by_band[band] = np.full(n_pairs, np.nan, dtype=np.float64)
             oaec_by_band[band] = np.full(n_pairs, np.nan, dtype=np.float64)
             continue
-        Z_b = band_Z[band]
-        U_b = band_U[band]
-        env_b = band_env[band]
-        # Downsample envelope/orthogonalized projections to <= 100 Hz for fast Hipp AEC
-        env_stride = max(1, int(round(sf / 100.0)))
-        Z_ds = Z_b[::env_stride, :]
-        U_ds = U_b[::env_stride, :]
+        sos = signal.butter(4, [max(lo, 1e-6) / nyq, min(hi, nyq * 0.99) / nyq], btype="bandpass", output="sos")
+        z_parts: list[np.ndarray] = []
+        plv_gram = np.zeros((n_ch, n_ch), dtype=np.complex128)
+        aec_shift: np.ndarray | None = None
+        aec_sum = np.zeros(n_ch, dtype=np.float64)
+        aec_sum_sq = np.zeros(n_ch, dtype=np.float64)
+        aec_gram = np.zeros((n_ch, n_ch), dtype=np.float64)
+        n_trim_tot = 0
+        ppc_unit_sum = np.zeros((n_ch, n_ch), dtype=np.complex128) if not use_sparse_pair_ppc else None
+        ppc_pair_unit_sum = np.zeros(n_pairs, dtype=np.complex128) if use_sparse_pair_ppc else None
+        n_ppc_wins_total = 0
+        t_blk_wins = max(1, 65536 // max(1, ppc_win_n))
+        t_blk = t_blk_wins * ppc_win_n
+        inv_ppc_w = 1.0 / float(ppc_win_n)
+        for s_ct in trim_segs_ct:
+            n_s = int(s_ct.shape[1])
+            n_fft = int(sp_fft.next_fast_len(n_s))
+            sl = slice(trim, n_s - trim) if trim > 0 else slice(None)
+            n_t_s = int(n_s - 2 * trim) if trim > 0 else n_s
+            ana_s = np.empty((n_t_s, n_ch), dtype=np.complex64)
+            for c0 in range(0, n_ch, ch_blk_hilb):
+                c1 = min(n_ch, c0 + ch_blk_hilb)
+                seg_b = s_ct[c0:c1, :].astype(np.float64, copy=True)
+                seg_b -= np.mean(seg_b, axis=-1, keepdims=True)
+                flat_seg_m = np.ptp(seg_b, axis=-1) <= 1e-12
+                if bool(np.any(flat_seg_m)):
+                    seg_b[flat_seg_m, :] = 0.0
+                bp_ct = signal.sosfiltfilt(sos, seg_b, axis=-1)
+                del seg_b
+                F_r = sp_fft.rfft(bp_ct.astype(np.float32, copy=False), n=n_fft, axis=-1)
+                del bp_ct
+                H_c = np.zeros((c1 - c0, n_fft), dtype=np.complex64)
+                H_c[:, 0] = F_r[:, 0]
+                if n_fft % 2 == 0:
+                    H_c[:, 1 : n_fft // 2] = 2.0 * F_r[:, 1 : n_fft // 2]
+                    H_c[:, n_fft // 2] = F_r[:, n_fft // 2]
+                else:
+                    H_c[:, 1 : (n_fft + 1) // 2] = 2.0 * F_r[:, 1 : (n_fft + 1) // 2]
+                del F_r
+                ana_ct = sp_fft.ifft(H_c, axis=-1)[:, :n_s][:, sl]
+                del H_c
+                ana_s[:, c0:c1] = ana_ct.T.astype(np.complex64, copy=False)
+                del ana_ct
+            z_parts.append(ana_s[::env_stride, :].copy())
+
+            # Stream in PPC-window-aligned 64-bit blocks: eliminates float32/complex64 BLAS mantissa
+            # saturation & catastrophic cancellation on 1–2h spans AND avoids holding full-span amp/u/PPC tensors!
+            for t0 in range(0, n_t_s, t_blk):
+                t1 = min(n_t_s, t0 + t_blk)
+                ana_b = ana_s[t0:t1, :].astype(np.complex128)
+                amp_b = np.abs(ana_b)
+                u_b = np.divide(ana_b, np.maximum(amp_b, 1e-12))
+                del ana_b
+                if aec_shift is None:
+                    aec_shift = np.mean(amp_b, axis=0, keepdims=True)
+                da_b = amp_b - aec_shift
+                del amp_b
+                plv_gram += u_b.conj().T @ u_b
+                aec_sum += np.sum(da_b, axis=0)
+                aec_sum_sq += np.sum(da_b * da_b, axis=0)
+                aec_gram += da_b.T @ da_b
+                del da_b
+                nw_b = (t1 - t0) // ppc_win_n
+                if nw_b >= 1:
+                    U_w = u_b[: nw_b * ppc_win_n, :].reshape(nw_b, ppc_win_n, n_ch)
+                    if use_sparse_pair_ppc and ppc_pair_unit_sum is not None:
+                        p_blk = 2048
+                        for p0_k in range(0, n_pairs, p_blk):
+                            p1_k = min(n_pairs, p0_k + p_blk)
+                            bi_k = ii_arr[p0_k:p1_k]
+                            bj_k = jj_arr[p0_k:p1_k]
+                            m_p = np.mean(U_w[:, :, bi_k] * np.conj(U_w[:, :, bj_k]), axis=1)
+                            ppc_pair_unit_sum[p0_k:p1_k] += np.sum(
+                                m_p / np.maximum(np.abs(m_p), 1e-12), axis=0
+                            )
+                    elif ppc_unit_sum is not None:
+                        m_all = np.matmul(U_w.transpose(0, 2, 1), U_w.conj()) * inv_ppc_w
+                        ppc_unit_sum += np.sum(m_all / np.maximum(np.abs(m_all), 1e-12), axis=0)
+                        del m_all
+                    n_ppc_wins_total += nw_b
+                    del U_w
+                del u_b
+            n_trim_tot += n_t_s
+            del ana_s
+        Z_ds = np.vstack(z_parts)
+        del z_parts
+
+        E_ds = np.abs(Z_ds).astype(np.float32, copy=False)
+        E_ds_rms = np.sqrt(np.mean(E_ds.astype(np.float64) ** 2, axis=0))
+        valid_sig_pair = (E_ds_rms[ii_arr] > 1e-12) & (E_ds_rms[jj_arr] > 1e-12)
+
+        plv_m = np.clip(np.abs(plv_gram / float(n_trim_tot)), 0.0, 1.0)
+        plv_by_band[band] = np.where(valid_sig_pair, plv_m[ii_arr, jj_arr], np.nan)
+
+        inv_n = 1.0 / float(n_trim_tot)
+        e_mean = aec_sum * inv_n
+        e_var = np.maximum(aec_sum_sq * inv_n - e_mean ** 2, 0.0)
+        e_std = np.sqrt(e_var)
+        valid_e = e_std > 1e-12
+        cov_m = aec_gram * inv_n - np.outer(e_mean, e_mean)
+        denom_aec = np.outer(np.where(valid_e, e_std, 1.0), np.where(valid_e, e_std, 1.0))
+        aec_m = np.where(np.outer(valid_e, valid_e), np.clip(cov_m / denom_aec, -1.0, 1.0), np.nan)
+        aec_by_band[band] = aec_m[ii_arr, jj_arr]
+
+        ppc_v = np.full(n_pairs, np.nan, dtype=np.float64)
+        if n_ppc_wins_total >= 2:
+            if use_sparse_pair_ppc and ppc_pair_unit_sum is not None:
+                r2_vec = np.abs(ppc_pair_unit_sum) ** 2
+                ppc_v = (r2_vec - float(n_ppc_wins_total)) / float(n_ppc_wins_total * (n_ppc_wins_total - 1))
+            elif ppc_unit_sum is not None:
+                r2_mat = np.abs(ppc_unit_sum) ** 2
+                ppc_mat = (r2_mat - float(n_ppc_wins_total)) / float(n_ppc_wins_total * (n_ppc_wins_total - 1))
+                ppc_v = ppc_mat[ii_arr, jj_arr]
+            ppc_v = np.where(valid_sig_pair, ppc_v, np.nan)
+
+        U_ds = np.divide(Z_ds, np.maximum(E_ds, 1e-12), dtype=np.complex64)
         Zr = np.ascontiguousarray(Z_ds.real, dtype=np.float32)
         Zi = np.ascontiguousarray(Z_ds.imag, dtype=np.float32)
         Ur = np.ascontiguousarray(U_ds.real, dtype=np.float32)
         Ui = np.ascontiguousarray(U_ds.imag, dtype=np.float32)
-        E_ds = env_b[::env_stride, :].astype(np.float32, copy=False)
-        E_ds_c = E_ds - np.mean(E_ds, axis=0, keepdims=True)
-        E_ds_sd = np.sqrt(np.mean(E_ds_c ** 2, axis=0))
-
-        # Windowed mean complex unit phase differences for PPC via single batched 3D matmul
-        ppc_v = np.full(n_pairs, np.nan, dtype=np.float64)
-        if n_ppc_wins >= 2:
-            U_win = U_b[: n_ppc_wins * ppc_win_n, :].reshape(n_ppc_wins, ppc_win_n, n_ch)
-            inv_w = np.float32(1.0 / float(ppc_win_n))
-            m_all = np.matmul(U_win.transpose(0, 2, 1), U_win.conj()) * inv_w
-            sum_unit = np.sum(m_all / np.maximum(np.abs(m_all), 1e-12), axis=0, dtype=np.complex128)
-            r2_mat = np.abs(sum_unit) ** 2
-            ppc_mat = (r2_mat - float(n_ppc_wins)) / float(n_ppc_wins * (n_ppc_wins - 1))
-            ppc_v = ppc_mat[ii_arr, jj_arr]
+        del Z_ds, U_ds
+        E_ds_c = E_ds - np.mean(E_ds, axis=0, keepdims=True, dtype=np.float64).astype(np.float32)
+        E_ds_sd = np.sqrt(np.mean(E_ds_c ** 2, axis=0, dtype=np.float64))
 
         oaec_v = np.full(n_pairs, np.nan, dtype=np.float64)
-        blk = 2048
+        blk = max(1, min(2048, 8_000_000 // max(1, int(E_ds.shape[0]))))
         for p0 in range(0, n_pairs, blk):
             p1 = min(n_pairs, p0 + blk)
             bi = ii_arr[p0:p1]
             bj = jj_arr[p0:p1]
-            # Hipp et al. (2012) symmetric orthogonalized amplitude envelope correlation
-            # Im(Z_j * conj(U_i)) = Zi_j * Ur_i - Zr_j * Ui_i (zero complex temporary allocation!)
-            y_orth_i = np.abs(Zi[:, bj] * Ur[:, bi] - Zr[:, bj] * Ui[:, bi])
-            x_orth_j = np.abs(Zi[:, bi] * Ur[:, bj] - Zr[:, bi] * Ui[:, bj])
-            yi_c = y_orth_i - np.mean(y_orth_i, axis=0, keepdims=True)
-            xj_c = x_orth_j - np.mean(x_orth_j, axis=0, keepdims=True)
-            yi_sd = np.sqrt(np.mean(yi_c ** 2, axis=0))
-            xj_sd = np.sqrt(np.mean(xj_c ** 2, axis=0))
             valid_env = (E_ds_sd[bi] > 1e-12) & (E_ds_sd[bj] > 1e-12)
-            rel_floor_y = np.maximum(1e-12, 64.0 * eps32 * E_ds_sd[bj])
-            rel_floor_x = np.maximum(1e-12, 64.0 * eps32 * E_ds_sd[bi])
+            rel_floor_y = np.maximum(1e-12, 64.0 * eps32 * np.maximum(E_ds_sd[bj], E_ds_rms[bj]))
+            rel_floor_x = np.maximum(1e-12, 64.0 * eps32 * np.maximum(E_ds_sd[bi], E_ds_rms[bi]))
+
+            y_orth_i = np.abs(Zi[:, bj] * Ur[:, bi] - Zr[:, bj] * Ui[:, bi])
+            yi_c = y_orth_i - np.mean(y_orth_i, axis=0, keepdims=True, dtype=np.float64).astype(np.float32)
+            del y_orth_i
+            yi_sd = np.sqrt(np.mean(yi_c ** 2, axis=0, dtype=np.float64))
+            cov_1 = np.mean(E_ds_c[:, bi] * yi_c, axis=0, dtype=np.float64)
+            del yi_c
             with np.errstate(divide="ignore", invalid="ignore"):
                 c1 = np.where(
                     ~valid_env,
                     np.nan,
                     np.where(
                         yi_sd > rel_floor_y,
-                        np.mean(E_ds_c[:, bi] * yi_c, axis=0) / np.where(yi_sd > rel_floor_y, E_ds_sd[bi] * yi_sd, 1.0),
+                        cov_1 / np.where(yi_sd > rel_floor_y, E_ds_sd[bi] * yi_sd, 1.0),
                         0.0,
                     ),
                 )
+
+            x_orth_j = np.abs(Zi[:, bi] * Ur[:, bj] - Zr[:, bi] * Ui[:, bj])
+            xj_c = x_orth_j - np.mean(x_orth_j, axis=0, keepdims=True, dtype=np.float64).astype(np.float32)
+            del x_orth_j
+            xj_sd = np.sqrt(np.mean(xj_c ** 2, axis=0, dtype=np.float64))
+            cov_2 = np.mean(E_ds_c[:, bj] * xj_c, axis=0, dtype=np.float64)
+            del xj_c
+            with np.errstate(divide="ignore", invalid="ignore"):
                 c2 = np.where(
                     ~valid_env,
                     np.nan,
                     np.where(
                         xj_sd > rel_floor_x,
-                        np.mean(E_ds_c[:, bj] * xj_c, axis=0) / np.where(xj_sd > rel_floor_x, E_ds_sd[bj] * xj_sd, 1.0),
+                        cov_2 / np.where(xj_sd > rel_floor_x, E_ds_sd[bj] * xj_sd, 1.0),
                         0.0,
                     ),
                 )
-            oaec_v[p0:p1] = np.where(valid_env, np.clip(0.5 * (c1.astype(np.float64) + c2.astype(np.float64)), -1.0, 1.0), np.nan)
+            oaec_v[p0:p1] = np.where(valid_env, np.clip(0.5 * (c1 + c2), -1.0, 1.0), np.nan)
         ppc_by_band[band] = ppc_v
         oaec_by_band[band] = oaec_v
 
@@ -941,8 +1215,6 @@ def pairwise_coupling_by_band(
         cname_i = ch_names_str[ci]
         cname_j = ch_names_str[cj]
         for band, _, _, _ in covered_bands:
-            plv_val = float(band_plv_mat[band][ci, cj]) if band in band_plv_mat else np.nan
-            aec_val = float(band_aec_mat[band][ci, cj]) if band in band_aec_mat else np.nan
             rows.append(
                 {
                     "channel_i": cname_i,
@@ -952,14 +1224,36 @@ def pairwise_coupling_by_band(
                     "coherence": float(coh_by_band[band][p_idx]),
                     "imaginary_coherence": float(icoh_by_band[band][p_idx]),
                     "wpli_debiased": float(wpli_by_band[band][p_idx]),
-                    "plv": plv_val,
+                    "plv": float(plv_by_band[band][p_idx]),
                     "ppc": float(ppc_by_band[band][p_idx]),
-                    "amplitude_envelope_correlation": aec_val,
+                    "amplitude_envelope_correlation": float(aec_by_band[band][p_idx]),
                     "orth_amplitude_envelope_correlation": float(oaec_by_band[band][p_idx]),
                     "volume_conduction_risk": str(volume_conduction_risk),
                 }
             )
     return rows
+
+
+def pairwise_coupling_by_band(
+    lfp_2d: np.ndarray,
+    sf: float,
+    channel_names: Sequence[str],
+    bands: Mapping[str, tuple[float, float]],
+    *,
+    nperseg_sec: float = 2.0,
+    edge_trim_sec: float = 2.0,
+    volume_conduction_risk: str = "unspecified",
+) -> list[dict[str, Any]]:
+    """Vectorized O(C) precomputed coherence, |Im(coherency)|, debiased WPLI, PLV, PPC, AEC & orthogonalized AEC."""
+    return pairwise_coupling_by_band_multi_span(
+        [lfp_2d],
+        sf,
+        channel_names,
+        bands,
+        nperseg_sec=nperseg_sec,
+        edge_trim_sec=edge_trim_sec,
+        volume_conduction_risk=volume_conduction_risk,
+    )
 
 
 def lempel_ziv_complexity(bits: np.ndarray) -> int:
@@ -1039,74 +1333,122 @@ def window_lzc_pac_states(
     decim = max(1, int(round(sf_f / sym_rate))) if sym_rate > 0 else 1
 
     rows: list[dict[str, Any]] = []
+    shuf_cache: dict[tuple[int, int], float] = {}
+    ch_batch_sz = 16
+    sos_lzc = (
+        signal.butter(4, [max(lzc_lo, 1e-6) / nyq, min(lzc_hi, 0.99 * nyq) / nyq], btype="bandpass", output="sos")
+        if lzc_covered
+        else None
+    )
+    sos_ph = (
+        signal.butter(4, [max(ph_lo, 1e-6) / nyq, min(ph_hi, 0.99 * nyq) / nyq], btype="bandpass", output="sos")
+        if pac_covered
+        else None
+    )
+    sos_am = (
+        signal.butter(4, [max(amp_lo, 1e-6) / nyq, min(amp_hi, 0.99 * nyq) / nyq], btype="bandpass", output="sos")
+        if pac_covered
+        else None
+    )
     for seg in clean_segments:
-        data = np.asarray(seg["data"], dtype=float)
-        if data.ndim == 1:
-            data = data[:, None]
-        n_samp, n_ch = data.shape
+        data_raw = np.asarray(seg["data"])
+        if data_raw.ndim == 1:
+            data_raw = data_raw[:, None]
+        n_samp, n_ch = data_raw.shape
         if n_samp <= 2 * trim + win:
             continue
         seg_start_s = float(seg["start_sec"])
 
-        # Pre-compute analytic signals on FULL contiguous clean segment first using next_fast_len FFT!
         n_fft = int(sp_fft.next_fast_len(n_samp))
         n_inner = n_samp - 2 * trim
         sl = slice(trim, n_samp - trim) if trim > 0 else slice(None)
-        lzc_env: np.ndarray | None = None
-        if lzc_covered:
-            sos_lzc = signal.butter(4, [max(lzc_lo, 1e-6) / nyq, min(lzc_hi, 0.99 * nyq) / nyq], btype="bandpass", output="sos")
-            bp_lzc = signal.sosfiltfilt(sos_lzc, data, axis=0)
-            lzc_env = np.abs(signal.hilbert(bp_lzc, N=n_fft, axis=0)[:n_samp, :])[sl, :]
-        pac_ph: np.ndarray | None = None
-        pac_amp: np.ndarray | None = None
-        if pac_covered:
-            sos_ph = signal.butter(4, [max(ph_lo, 1e-6) / nyq, min(ph_hi, 0.99 * nyq) / nyq], btype="bandpass", output="sos")
-            sos_am = signal.butter(4, [max(amp_lo, 1e-6) / nyq, min(amp_hi, 0.99 * nyq) / nyq], btype="bandpass", output="sos")
-            pac_ph = np.angle(signal.hilbert(signal.sosfiltfilt(sos_ph, data, axis=0), N=n_fft, axis=0)[:n_samp, :])[sl, :]
-            pac_amp = np.abs(signal.hilbert(signal.sosfiltfilt(sos_am, data, axis=0), N=n_fft, axis=0)[:n_samp, :])[sl, :]
+        offs = list(range(0, n_inner - win + 1, step))
+        n_wins = len(offs)
+        if n_wins == 0:
+            continue
+
+        # Process channels in bounded batches (<=16 ch) so 384-ch x 2h recordings stay <1.5 GiB RAM!
+        win_raw_sum = np.zeros(n_wins, dtype=np.float64)
+        win_raw_cnt = np.zeros(n_wins, dtype=np.int64)
+        win_norm_sum = np.zeros(n_wins, dtype=np.float64)
+        win_norm_cnt = np.zeros(n_wins, dtype=np.int64)
+        win_pac_sum = np.zeros(n_wins, dtype=np.float64)
+        win_pac_cnt = np.zeros(n_wins, dtype=np.int64)
+
+        for c0 in range(0, n_ch, ch_batch_sz):
+            c1 = min(n_ch, c0 + ch_batch_sz)
+            b_data = np.array(data_raw[:, c0:c1], dtype=np.float64, copy=True)
+            b_ch = int(b_data.shape[1])
+            b_fin_all = np.all(np.isfinite(b_data), axis=0)
+            if bool(np.any(b_fin_all)):
+                b_data[:, b_fin_all] -= np.mean(b_data[:, b_fin_all], axis=0, keepdims=True)
+                flat_b = np.zeros(b_ch, dtype=bool)
+                flat_b[b_fin_all] = np.ptp(b_data[:, b_fin_all], axis=0) <= 1e-12
+                if bool(np.any(flat_b)):
+                    b_data[:, flat_b] = 0.0
+
+            if sos_lzc is not None:
+                bp_lzc = signal.sosfiltfilt(sos_lzc, b_data, axis=0)
+                lzc_env = np.abs(signal.hilbert(bp_lzc, N=n_fft, axis=0)[:n_samp, :])[sl, :]
+                del bp_lzc
+                for wi, off in enumerate(offs):
+                    w_env = lzc_env[off : off + win, :]
+                    for ch in range(b_ch):
+                        col_w = w_env[:, ch]
+                        if not np.all(np.isfinite(col_w)):
+                            continue
+                        if float(np.ptp(col_w)) <= 1e-12:
+                            win_raw_cnt[wi] += 1
+                            win_norm_cnt[wi] += 1
+                            continue
+                        med_c = float(np.median(col_w))
+                        bits_ch = (col_w > med_c)[::decim]
+                        rc = lempel_ziv_complexity(bits_ch)
+                        if rc == 0:
+                            win_raw_cnt[wi] += 1
+                            win_norm_cnt[wi] += 1
+                            continue
+                        n_bits = int(bits_ch.size)
+                        n_ones = int(np.sum(bits_ch))
+                        cache_key = (n_bits, n_ones)
+                        m_shuf = shuf_cache.get(cache_key)
+                        if m_shuf is None:
+                            shuf = [lempel_ziv_complexity(rng.permutation(bits_ch)) for _ in range(int(n_shuffles))]
+                            m_shuf = float(np.mean(shuf)) if shuf else np.nan
+                            shuf_cache[cache_key] = m_shuf
+                        win_raw_sum[wi] += float(rc)
+                        win_raw_cnt[wi] += 1
+                        if np.isfinite(m_shuf) and m_shuf > 0.0:
+                            win_norm_sum[wi] += float(rc / m_shuf)
+                            win_norm_cnt[wi] += 1
+                del lzc_env
+
+            if sos_ph is not None and sos_am is not None:
+                bp_ph = signal.sosfiltfilt(sos_ph, b_data, axis=0)
+                ana_ph = signal.hilbert(bp_ph, N=n_fft, axis=0)[:n_samp, :][sl, :]
+                pac_ph = np.where(np.abs(ana_ph) > 1e-12, np.angle(ana_ph), np.nan)
+                del bp_ph, ana_ph
+                bp_am = signal.sosfiltfilt(sos_am, b_data, axis=0)
+                pac_amp = np.abs(signal.hilbert(bp_am, N=n_fft, axis=0)[:n_samp, :])[sl, :]
+                del bp_am
+                for wi, off in enumerate(offs):
+                    for ch in range(b_ch):
+                        mi_v = modulation_index_from_profile(
+                            phase_binned_amplitude(
+                                pac_ph[off : off + win, ch], pac_amp[off : off + win, ch], n_bins=n_pac_bins
+                            )
+                        )
+                        if np.isfinite(mi_v):
+                            win_pac_sum[wi] += float(mi_v)
+                            win_pac_cnt[wi] += 1
+                del pac_ph, pac_amp
+            del b_data
 
         inner_start_s = seg_start_s + trim / sf_f
-        for off in range(0, n_inner - win + 1, step):
-            if lzc_env is not None:
-                w_env = lzc_env[off : off + win, :]
-                ch_raws: list[float] = []
-                ch_norms: list[float] = []
-                for ch in range(n_ch):
-                    col_w = w_env[:, ch]
-                    if not np.all(np.isfinite(col_w)) or float(np.ptp(col_w)) <= 1e-12:
-                        ch_raws.append(0.0)
-                        ch_norms.append(0.0)
-                        continue
-                    med_c = float(np.median(col_w))
-                    bits_ch = (col_w > med_c)[::decim]
-                    rc = lempel_ziv_complexity(bits_ch)
-                    if rc == 0:
-                        ch_raws.append(0.0)
-                        ch_norms.append(0.0)
-                        continue
-                    shuf = [lempel_ziv_complexity(rng.permutation(bits_ch)) for _ in range(int(n_shuffles))]
-                    m_shuf = float(np.mean(shuf)) if shuf else np.nan
-                    ch_raws.append(float(rc))
-                    ch_norms.append(float(rc / m_shuf) if (np.isfinite(m_shuf) and m_shuf > 0) else np.nan)
-                raw_c: float = float(np.nanmean(ch_raws)) if ch_raws else np.nan
-                lzc_norm: float = float(np.nanmean(ch_norms)) if any(np.isfinite(ch_norms)) else np.nan
-            else:
-                raw_c = np.nan
-                lzc_norm = np.nan
-
-            if pac_ph is not None and pac_amp is not None:
-                mis = [
-                    modulation_index_from_profile(
-                        phase_binned_amplitude(
-                            pac_ph[off : off + win, ch], pac_amp[off : off + win, ch], n_bins=n_pac_bins
-                        )
-                    )
-                    for ch in range(n_ch)
-                ]
-                finite_mis = [m for m in mis if np.isfinite(m)]
-                pac_val = float(np.mean(finite_mis)) if finite_mis else np.nan
-            else:
-                pac_val = np.nan
+        for wi, off in enumerate(offs):
+            raw_c = float(win_raw_sum[wi] / win_raw_cnt[wi]) if (sos_lzc is not None and win_raw_cnt[wi] > 0) else np.nan
+            lzc_norm = float(win_norm_sum[wi] / win_norm_cnt[wi]) if (sos_lzc is not None and win_norm_cnt[wi] > 0) else np.nan
+            pac_val = float(win_pac_sum[wi] / win_pac_cnt[wi]) if (sos_ph is not None and win_pac_cnt[wi] > 0) else np.nan
 
             rows.append(
                 {
@@ -1216,6 +1558,34 @@ def _ar_forecast(x: np.ndarray, coef: np.ndarray, n_ahead: int) -> np.ndarray:
     return out
 
 
+def _analytic_ar_tapered_hilbert(
+    usable: np.ndarray,
+    coef: np.ndarray,
+    n_ahead_core: int,
+    n_taper: int,
+) -> np.ndarray:
+    """Strictly causal AR-backcast/forecast cosine-tapered Hilbert transform (<= 0.05 deg edge bias).
+
+    Extends `usable` forward by `n_ahead_core + n_taper` samples and backward by `n_taper` samples
+    strictly from the pre-onset ridge-AR model (`coef`), tapers the outer `n_taper` flanks smoothly
+    to zero via a half-cosine window so the padded vector has zero step/slope edge discontinuity,
+    computes `scipy.signal.hilbert(..., N=next_fast_len(...))`, and returns the slice aligned to
+    `[usable, forecast_core]`.
+    """
+    u = np.asarray(usable, dtype=np.float64)
+    n_u = int(u.size)
+    n_core = max(1, int(n_ahead_core))
+    nt = max(32, int(n_taper))
+    fc_full = _ar_forecast(u, coef, n_core + nt)
+    bc = _ar_forecast(u[::-1], coef, nt)[::-1].copy()
+    win_l = 0.5 * (1.0 - np.cos(np.pi * np.arange(nt, dtype=np.float64) / float(nt)))
+    bc *= win_l
+    fc_full[-nt:] *= win_l[::-1]
+    padded = np.concatenate([bc, u, fc_full])
+    n_fft = int(sp_fft.next_fast_len(int(padded.size)))
+    return signal.hilbert(padded, N=n_fft)[nt : nt + n_u + n_core]
+
+
 def pre_onset_phase(
     trace: np.ndarray,
     sf: float,
@@ -1240,10 +1610,19 @@ def pre_onset_phase(
     """
     arr = np.asarray(trace, dtype=float)
     sf = float(sf)
+    lo_f, hi_f = float(lo), float(hi)
+    if not (np.isfinite(sf) and sf > 0.0 and np.isfinite(lo_f) and np.isfinite(hi_f) and 0.0 < lo_f < hi_f < 0.495 * sf):
+        return {
+            "phase_rad": float("nan"),
+            "phase_deg": float("nan"),
+            "amplitude": float("nan"),
+            "method": "band_exceeds_nyquist",
+            "ar_order": 0,
+        }
     onset = int(onset_index)
-    n_pre = int(round(float(pre_cycles) * sf / float(lo)))
-    numtaps = int(round(float(filter_cycles) * sf / float(lo))) | 1
+    numtaps = int(round(float(filter_cycles) * sf / lo_f)) | 1
     half = numtaps // 2
+    n_pre = max(int(round(float(pre_cycles) * sf / lo_f)), 2 * half + 64)
     nan_out = {
         "phase_rad": float("nan"),
         "phase_deg": float("nan"),
@@ -1272,20 +1651,36 @@ def pre_onset_phase(
         return nan_out
     pre = pre - float(np.mean(pre))
     taps = signal.firwin(numtaps, [float(lo), float(hi)], pass_zero=False, fs=sf)
+    if float(np.ptp(pre)) <= 1e-12:
+        return {
+            "phase_rad": float("nan"),
+            "phase_deg": float("nan"),
+            "amplitude": float("nan"),
+            "method": "degenerate_zero_amplitude",
+            "ar_order": 0,
+        }
     usable = np.convolve(pre, taps, mode="valid")
     order = int(ar_order) if ar_order is not None else int(min(round(sf / float(lo)), usable.size // 4, 300))
     order = max(2, min(order, usable.size - 2))
     coef = _fit_ar_ridge(usable, order, float(ridge))
     n_ahead = half + max(1, int(round(float(forecast_cycles) * sf / float(lo))))
-    forecast = _ar_forecast(usable, coef, n_ahead)
-    extended = np.concatenate([usable, forecast])
-    analytic = signal.hilbert(extended)
+    n_taper = max(32, int(round(2.0 * sf / float(lo))))
+    analytic = _analytic_ar_tapered_hilbert(usable, coef, n_ahead, n_taper)
     onset_at = usable.size + half
+    amp = float(np.abs(analytic[onset_at]))
+    if not np.isfinite(amp) or amp <= 1e-12:
+        return {
+            "phase_rad": float("nan"),
+            "phase_deg": float("nan"),
+            "amplitude": float("nan"),
+            "method": "degenerate_zero_amplitude",
+            "ar_order": order,
+        }
     ph = float(np.angle(analytic[onset_at]))
     return {
         "phase_rad": ph,
         "phase_deg": float(wrap_deg(ph)),
-        "amplitude": float(np.abs(analytic[onset_at])),
+        "amplitude": amp,
         "method": "pre_onset_fir_ar_forecast",
         "ar_order": order,
     }
@@ -1330,9 +1725,11 @@ def extract_antialiased_lfp(
         step = max(1, int(round(sf / float(target_sf_hz))))
         out_sf = sf / float(step)
 
-    # Overlap chunks by 0.25 s on each side when decimating to avoid chunk-boundary FIR transients
+    # Overlap chunks by 0.25 s on each side when decimating to avoid chunk-boundary FIR transients,
+    # while bounding per-chunk RAM (~128 MiB/buffer even on 384-ch x 30 kHz probes).
     pad_f = int(round(0.25 * sf)) if step > 1 else 0
-    chunk_f = max(step * 64, int(round(float(chunk_duration_sec) * sf)))
+    max_frames_mem = max(step * 64, 16_000_000 // max(1, len(ch_list)))
+    chunk_f = max(step * 64, min(int(round(float(chunk_duration_sec) * sf)), max_frames_mem))
     # Align chunk_f to exact multiple of step
     chunk_f = (chunk_f // step) * step
     pad_f = (pad_f // step) * step
@@ -1370,11 +1767,14 @@ def extract_causal_decimated_lfp(
     target_sf_hz: float = 1000.0,
     chunk_duration_sec: float = 120.0,
     m_aa: int = 4,
-) -> tuple[np.ndarray, float, int, int]:
+    return_nonfinite_mask: bool = False,
+) -> tuple[Any, ...]:
     """Strictly causal anti-aliased decimated LFP extraction (zero lookahead across samples).
 
-    Returns `(traces_f32, out_sf_hz, decimation_step, aa_delay_dec_samples)`.
-    Sample `j` of the returned array depends ONLY on raw frames `<= j * decimation_step`,
+    Returns `(traces_f32, out_sf_hz, decimation_step, aa_delay_dec_samples)` by default, or a
+    5-tuple appending boolean `causal_nonfinite_mask` (shape `(n_dec, n_ch)`) when
+    `return_nonfinite_mask=True`.
+    Sample `j` of the returned array (and mask) depends ONLY on raw frames `<= j * decimation_step`,
     guaranteeing zero post-onset leakage when persisted inside `lfp_trace_1khz.npz`.
     """
     from .io import get_traces_in_uV
@@ -1383,7 +1783,10 @@ def extract_causal_decimated_lfp(
     n_frames = int(recording.get_num_frames(segment_index=0))
     ch_list = [str(c) for c in channel_ids]
     if n_frames <= 0 or not ch_list:
-        return np.empty((0, len(ch_list)), dtype=np.float32), sf, 1, 0
+        empty_tr = np.empty((0, len(ch_list)), dtype=np.float32)
+        if return_nonfinite_mask:
+            return empty_tr, sf, 1, 0, np.empty((0, len(ch_list)), dtype=bool)
+        return empty_tr, sf, 1, 0
 
     if sf <= float(target_sf_hz) * 1.25:
         step = 1
@@ -1396,29 +1799,56 @@ def extract_causal_decimated_lfp(
         aa_delay = int(m_aa)
         taps_aa = signal.firwin(2 * aa_delay * step + 1, 0.45 * out_sf, fs=sf)
 
-    chunk_f = max(step * 64, int(round(float(chunk_duration_sec) * sf)))
+    fir_len = int(taps_aa.size) if taps_aa is not None else 1
+    max_frames_mem = max(step * 64, 8_000_000 // max(1, len(ch_list)))
+    chunk_f = max(step * 64, min(int(round(float(chunk_duration_sec) * sf)), max_frames_mem))
     chunk_f = (chunk_f // step) * step
 
     zi: np.ndarray | None = None
     parts: list[np.ndarray] = []
+    nf_parts: list[np.ndarray] = []
+    prev_last_nf = np.full(len(ch_list), -10**15, dtype=np.int64)
     for start in range(0, n_frames, chunk_f):
         stop = min(n_frames, start + chunk_f)
         tr = np.asarray(
             get_traces_in_uV(recording, segment_index=0, start_frame=start, end_frame=stop, channel_ids=ch_list),
             dtype=np.float64,
         )
-        if not np.isfinite(tr).all():
-            tr = np.where(np.isfinite(tr), tr, 0.0)
+        raw_nf = ~np.isfinite(tr)
+        has_nf = bool(np.any(raw_nf))
+        if return_nonfinite_mask:
+            if step == 1 or taps_aa is None:
+                nf_parts.append(raw_nf.copy())
+            elif not has_nf and bool(np.all((start - prev_last_nf) >= fir_len)):
+                n_dec_chunk = (stop - start + step - 1) // step
+                nf_parts.append(np.zeros((n_dec_chunk, len(ch_list)), dtype=bool))
+            else:
+                frame_idx = np.arange(start, stop, dtype=np.int64)[:, None]
+                nf_idx = np.where(raw_nf, frame_idx, -10**15)
+                nf_idx[0] = np.maximum(nf_idx[0], prev_last_nf)
+                last_nf = np.maximum.accumulate(nf_idx, axis=0)
+                prev_last_nf = last_nf[-1].copy()
+                dec_nf = (frame_idx[::step] - last_nf[::step]) < fir_len
+                nf_parts.append(dec_nf)
+                del frame_idx, nf_idx, last_nf
+        if has_nf:
+            tr = np.where(raw_nf, 0.0, tr)
+        del raw_nf
         if step == 1 or taps_aa is None:
             parts.append(tr.astype(np.float32))
+            del tr
             continue
         if zi is None:
             zi_1d = signal.lfilter_zi(taps_aa, [1.0])
             zi = zi_1d[:, None] * tr[0:1, :]
         y_chunk, zi = signal.lfilter(taps_aa, [1.0], tr, axis=0, zi=zi)
         parts.append(y_chunk[::step, :].astype(np.float32))
+        del tr, y_chunk
 
     out = np.vstack(parts) if parts else np.empty((0, len(ch_list)), dtype=np.float32)
+    if return_nonfinite_mask:
+        nf_out = np.vstack(nf_parts) if nf_parts else np.empty((0, len(ch_list)), dtype=bool)
+        return out, float(out_sf), int(step), int(aa_delay), nf_out
     return out, float(out_sf), int(step), int(aa_delay)
 
 
@@ -1507,6 +1937,14 @@ def causal_pre_onset_phase_from_1khz_trace(
         return {"phase_rad": float("nan"), "phase_deg": float("nan"), "amplitude": float("nan"), "method": "insufficient_pre_samples", "ar_order": 0}
 
     pre = pre - float(np.mean(pre))
+    if float(np.ptp(pre)) <= 1e-12:
+        return {
+            "phase_rad": float("nan"),
+            "phase_deg": float("nan"),
+            "amplitude": float("nan"),
+            "method": "degenerate_zero_amplitude",
+            "ar_order": 0,
+        }
     usable = np.convolve(pre, taps, mode="valid")
     order = int(ar_order) if ar_order is not None else int(min(round(float(sf) / lo), usable.size // 4, 300))
     order = max(2, min(order, usable.size - 2))
@@ -1515,9 +1953,8 @@ def causal_pre_onset_phase_from_1khz_trace(
     delta_dec = rel_t0 * float(sf) - float(j_last - half - aa_del)
     n_forecast_extra = max(1, int(round(float(forecast_cycles) * float(sf) / lo)))
     n_forecast = max(1, int(math.ceil(delta_dec)) + 2 + n_forecast_extra)
-    forecast = _ar_forecast(usable, coef, n_forecast)
-    extended = np.concatenate([usable, forecast])
-    analytic = signal.hilbert(extended)
+    n_taper = max(32, int(round(2.0 * float(sf) / lo)))
+    analytic = _analytic_ar_tapered_hilbert(usable, coef, n_forecast, n_taper)
 
     idx_f = float(usable.size - 1) + delta_dec
     i0 = int(math.floor(idx_f))
@@ -1534,6 +1971,15 @@ def causal_pre_onset_phase_from_1khz_trace(
         dph = float(np.angle(np.exp(1j * (ph1 - ph0))))
         ph = float(np.angle(np.exp(1j * (ph0 + frac * dph))))
         amp = float((1.0 - frac) * np.abs(analytic[i0]) + frac * np.abs(analytic[i0 + 1]))
+
+    if not np.isfinite(amp) or amp <= 1e-12:
+        return {
+            "phase_rad": float("nan"),
+            "phase_deg": float("nan"),
+            "amplitude": float("nan"),
+            "method": "degenerate_zero_amplitude",
+            "ar_order": order,
+        }
 
     return {
         "phase_rad": ph,
@@ -1554,29 +2000,36 @@ def is_causal_1khz_pre_onset_clean(
     z_thresh: float = 7.0,
     min_dur_ms: float = 5.0,
     merge_gap_ms: float = 100.0,
+    causal_nonfinite_mask: np.ndarray | None = None,
 ) -> list[bool]:
     """Strictly causal pre-onset artifact check using ONLY `causal_traces_2d[:end_dec, :]` (< t_onset).
 
     Avoids post-onset leakage from whole-recording `bad_intervals.parquet` (whose two-sided
     `sosfiltfilt` highpass can ring backward from a massive post-onset stimulus artifact into `< t_onset`).
     """
-    arr = np.asarray(causal_traces_2d, dtype=np.float64)
-    if arr.ndim != 2 or arr.shape[1] == 0:
+    raw_arr = np.asarray(causal_traces_2d)
+    if raw_arr.ndim != 2 or raw_arr.shape[1] == 0:
         return []
-    n_ch = int(arr.shape[1])
-    if end_dec <= 0 or end_dec > arr.shape[0] or req_start_dec < 0 or sf <= 0.0:
+    n_ch = int(raw_arr.shape[1])
+    if end_dec <= 0 or end_dec > raw_arr.shape[0] or req_start_dec < 0 or sf <= 0.0:
         return [False] * n_ch
 
-    # Inspect STRICTLY pre-onset history [0, end_dec) — zero post-onset sample access!
-    hist = arr[:end_dec, :]
+    # Inspect STRICTLY pre-onset history ending at end_dec — zero post-onset sample access!
+    lookback_f = int(math.ceil((float(pad_s) + float(merge_gap_ms) / 1000.0 + 0.25) * float(sf)))
+    scan_s = max(0, int(req_start_dec) - lookback_f)
+    max_hist_frames = max(int(round(60.0 * float(sf))), int(end_dec - scan_s))
+    hist_start = max(0, int(end_dec) - max_hist_frames)
+    hist = np.asarray(raw_arr[hist_start:end_dec, :], dtype=np.float64)
+    if causal_nonfinite_mask is not None:
+        nf_m = np.asarray(causal_nonfinite_mask)
+        if nf_m.ndim == 2 and nf_m.shape[0] >= end_dec and nf_m.shape[1] == n_ch:
+            hist = np.where(nf_m[hist_start:end_dec, :].astype(bool), np.nan, hist)
     med = np.nanmedian(hist, axis=0, keepdims=True)
     med = np.where(np.isfinite(med), med, 0.0)
     mad_sd = np.nanmedian(np.abs(hist - med), axis=0, keepdims=True) / 0.6744897501960817
     sd = np.where(np.isfinite(mad_sd) & (mad_sd > 1e-6), mad_sd, 1.0)
 
-    lookback_f = int(math.ceil((float(pad_s) + float(merge_gap_ms) / 1000.0 + 0.25) * float(sf)))
-    scan_s = max(0, int(req_start_dec) - lookback_f)
-    sub = hist[scan_s:end_dec, :]
+    sub = hist[scan_s - hist_start :, :]
     n_sub = int(sub.shape[0])
     if n_sub == 0:
         return [False] * n_ch
@@ -1584,13 +2037,27 @@ def is_causal_1khz_pre_onset_clean(
     finite = np.isfinite(sub)
     rail = np.zeros_like(finite, dtype=bool)
     min_rail = max(8, int(round(0.008 * float(sf))))
+    min_frozen_rail = max(32, int(round(0.025 * float(sf))))
     if n_sub >= min_rail:
         same = (sub[1:, :] == sub[:-1, :]) & finite[1:, :] & finite[:-1, :]
+        hist_fin = np.isfinite(hist)
         for ci in range(n_ch):
             if same[:, ci].any():
+                med_ci = float(med[0, ci])
+                sd_ci = float(sd[0, ci])
+                h_fin_c = hist_fin[:, ci]
+                if int(np.count_nonzero(h_fin_c)) >= 16:
+                    h_same = (hist[1:, ci] == hist[:-1, ci]) & h_fin_c[1:] & h_fin_c[:-1]
+                    ch_stuck = float(np.mean(h_same))
+                else:
+                    ch_stuck = 0.0
+                is_q_ci = ch_stuck >= 0.01
                 d_s = np.diff(same[:, ci].astype(np.int8), prepend=0, append=0)
                 for r0, r1 in zip(np.flatnonzero(d_s == 1), np.flatnonzero(d_s == -1)):
-                    if (r1 - r0) >= (min_rail - 1):
+                    run_len = int(r1 - r0) + 1
+                    if run_len >= min_rail and (
+                        (not is_q_ci) or run_len >= min_frozen_rail or abs(float(sub[r0, ci]) - med_ci) >= 3.5 * sd_ci
+                    ):
                         rail[r0 : min(n_sub, r1 + 1), ci] = True
 
     hard_bad = (~finite) | rail
@@ -1826,29 +2293,38 @@ class _CausalPreOnsetArtifactTracker:
             return {ch: False for ch in self.ch_list}
 
         finite = np.isfinite(loc)
+        loc_med = np.nanmedian(np.where(finite, loc, np.nan), axis=0)
+        loc_med = np.where(np.isfinite(loc_med), loc_med, bb_med).astype(np.float64)
         rail = np.zeros_like(finite, dtype=bool)
+        min_frozen_loc = max(32, int(round(0.025 * self.raw_sf)))
         if n_loc >= 8:
             same = (loc[1:, :] == loc[:-1, :]) & finite[1:, :] & finite[:-1, :]
             for ci in range(self.n_ch):
                 if same[:, ci].any():
                     d_s = np.diff(same[:, ci].astype(np.int8), prepend=0, append=0)
+                    sd_ref_r = max(float(bb_sd[ci] if self.dom == "WBC" else sd_vec[ci]), 1e-6)
+                    ch_stuck = float(np.mean(same[:, ci])) if same.shape[0] >= 16 else 0.0
+                    is_q_ci = ch_stuck >= 0.01
                     for r0, r1 in zip(np.flatnonzero(d_s == 1), np.flatnonzero(d_s == -1)):
-                        if (r1 - r0) >= 7:
+                        run_len = int(r1 - r0) + 1
+                        if run_len >= 8 and (
+                            (not is_q_ci)
+                            or run_len >= min_frozen_loc
+                            or abs(float(loc[r0, ci]) - float(loc_med[ci])) >= 3.5 * sd_ref_r
+                        ):
                             rail[r0 : min(n_loc, r1 + 1), ci] = True
 
         if self.dom == "WBC" and self.raw_sf > 700.0 and n_loc >= 64:
             det_loc = _highpass_chunk(loc.astype(np.float64), self.raw_sf, cutoff_hz=300.0)
         else:
-            med_l = np.nanmedian(np.where(finite, loc, np.nan), axis=0, keepdims=True)
-            med_l = np.where(np.isfinite(med_l), med_l, 0.0)
-            det_loc = loc.astype(np.float64) - med_l
+            det_loc = loc.astype(np.float64) - loc_med[None, :]
 
         abs_z = np.abs(det_loc) / sd_vec[None, :]
         hard_bad = (~finite) | rail
         per_ch_bad = hard_bad | (abs_z >= self.z_thresh)
 
         if self.dom == "WBC":
-            bb_raw = (np.abs(loc.astype(np.float64) - bb_med[None, :]) / bb_sd[None, :]) >= max(self.z_thresh, 12.0)
+            bb_raw = (np.abs(loc.astype(np.float64) - loc_med[None, :]) / bb_sd[None, :]) >= max(self.z_thresh, 12.0)
             min_bb_f = max(1, int(round(0.010 * self.raw_sf)))
             for ci in range(self.n_ch):
                 if bb_raw[:, ci].any():
@@ -1860,7 +2336,7 @@ class _CausalPreOnsetArtifactTracker:
         req_s_t = read_s / self.raw_sf
         req_e_t = raw_onset / self.raw_sf
         offset_s = scan_s / self.raw_sf
-        tol_s = 1.0 / self.raw_sf + 1e-6
+        tol_s = 0.5 / self.raw_sf
 
         # Stream-wide shared artifact voting (e.g., >=2 of 3 channels simultaneously artifacted -> blocks all channels!)
         shared_bad = np.sum(per_ch_bad, axis=1) >= self.min_shared
@@ -1941,53 +2417,14 @@ def compute_causal_event_pre_onset_phases_from_recording(
         return pd.DataFrame()
 
     reref_norm = str(rereference_mode or "none").strip().lower()
-    _, ref_ch_list, _ = apply_lfp_rereference(
-        np.zeros((1, len(ch_list)), dtype=np.float32),
+    _, ref_ch_list, constituents_by_ref_ch, _, _ = _plan_lfp_spatial_rereference(
         ch_list,
         mode=reref_norm,
         geometry_df=geometry_df,
-        lfp_input_reference=lfp_input_reference,
+        recording_id=str(recording_id),
     )
     if not ref_ch_list:
         return pd.DataFrame()
-
-    constituents_by_ref_ch: dict[str, list[str]]
-    if reref_norm == "none" or len(ch_list) < 2:
-        constituents_by_ref_ch = {ch: [ch] for ch in ref_ch_list}
-    elif reref_norm == "car":
-        constituents_by_ref_ch = {ch: list(ch_list) for ch in ref_ch_list}
-    elif reref_norm == "cmr":
-        constituents_by_ref_ch = {ch: [ch] for ch in ref_ch_list}
-    else:
-        order = list(range(len(ch_list)))
-        if geometry_df is not None and not geometry_df.empty and {"channel_id", "y_um"} <= set(geometry_df.columns):
-            g_map: dict[str, tuple[float, float]] = {}
-            for r_g in geometry_df.itertuples(index=False):
-                cid_g = str(getattr(r_g, "channel_id", "")).strip()
-                y_v = float(getattr(r_g, "y_um", 0.0))
-                x_v = float(getattr(r_g, "x_um", 0.0)) if hasattr(r_g, "x_um") else 0.0
-                if cid_g and np.isfinite(y_v):
-                    g_map[cid_g] = (x_v, y_v)
-            if all(c in g_map for c in ch_list):
-                order = sorted(range(len(ch_list)), key=lambda idx: (g_map[ch_list[idx]][0], g_map[ch_list[idx]][1], idx))
-        if reref_norm == "bipolar_adjacent":
-            constituents_by_ref_ch = {
-                f"{ch_list[order[k]]}-{ch_list[order[k + 1]]}": [ch_list[order[k]], ch_list[order[k + 1]]]
-                for k in range(len(order) - 1)
-            }
-        else:
-            constituents_by_ref_ch = {}
-            for pos, idx in enumerate(order):
-                if pos == 0:
-                    constituents_by_ref_ch[ch_list[idx]] = [ch_list[idx], ch_list[order[1]]]
-                elif pos == len(order) - 1:
-                    constituents_by_ref_ch[ch_list[idx]] = [ch_list[idx], ch_list[order[-2]]]
-                else:
-                    constituents_by_ref_ch[ch_list[idx]] = [
-                        ch_list[order[pos - 1]],
-                        ch_list[idx],
-                        ch_list[order[pos + 1]],
-                    ]
 
     raw_sf = float(recording.get_sampling_frequency())
     n_frames_total = int(recording.get_num_frames(segment_index=0))
@@ -2168,13 +2605,22 @@ def compute_causal_event_pre_onset_phases_from_recording(
                 mode=reref_norm,
                 geometry_df=geometry_df,
                 lfp_input_reference=lfp_input_reference,
+                recording_id=str(recording_id),
             )
             work_slice = np.asarray(ref_arr32, dtype=np.float64)
 
         for ci, ch in enumerate(ref_ch_list):
             constituents = constituents_by_ref_ch.get(ch, [ch])
             if clean_spans_by_channel is not None:
-                if ch in clean_spans_by_channel:
+                if reref_norm != "none" and all(c_raw in clean_spans_by_channel for c_raw in constituents):
+                    covered = all(
+                        any(
+                            (float(cs) <= t_req_start + tol) and (float(ce) >= t_req_end - tol)
+                            for cs, ce in clean_spans_by_channel.get(c_raw, [])
+                        )
+                        for c_raw in constituents
+                    )
+                elif ch in clean_spans_by_channel:
                     spans = clean_spans_by_channel.get(ch, [])
                     covered = any((float(cs) <= t_req_start + tol) and (float(ce) >= t_req_end - tol) for cs, ce in spans)
                 else:
@@ -2215,24 +2661,63 @@ def compute_causal_event_pre_onset_phases_from_recording(
                     else:
                         dec_pre = col_c
                     dec_pre = dec_pre - float(np.mean(dec_pre))
-                    usable = np.convolve(dec_pre, taps, mode="valid")
-                    order = int(ar_order) if ar_order is not None else int(min(round(out_sf / lo), usable.size // 4, 300))
-                    order = max(2, min(order, usable.size - 2))
-                    coef = _fit_ar_ridge(usable, order, float(ridge))
-                    total_delay = half + m_aa
-                    forecast = _ar_forecast(usable, coef, total_delay + n_forecast_extra)
-                    extended = np.concatenate([usable, forecast])
-                    analytic = signal.hilbert(extended)
-                    # Compensate exact decimation grid offset +(step-1)/raw_sf when step > 1
-                    onset_at = usable.size + total_delay - (1 if step > 1 else 0)
-                    ph = float(np.angle(analytic[onset_at]))
-                    res = {
-                        "phase_rad": ph,
-                        "phase_deg": float(wrap_deg(ph)),
-                        "amplitude": float(np.abs(analytic[onset_at])),
-                        "method": "pre_onset_fir_ar_forecast_raw_causal",
-                        "ar_order": order,
-                    }
+                    if float(np.ptp(col_c)) <= 1e-12 or float(np.ptp(dec_pre)) <= 1e-12:
+                        res = {
+                            "phase_rad": float("nan"),
+                            "phase_deg": float("nan"),
+                            "amplitude": float("nan"),
+                            "method": "degenerate_zero_amplitude",
+                            "ar_order": 0,
+                        }
+                    else:
+                        usable = np.convolve(dec_pre, taps, mode="valid")
+                        order = int(ar_order) if ar_order is not None else int(min(round(out_sf / lo), usable.size // 4, 300))
+                        order = max(2, min(order, usable.size - 2))
+                        coef = _fit_ar_ridge(usable, order, float(ridge))
+                        total_delay = half + m_aa
+                        # Exact fractional offset from usable[-1] (centered at raw_onset - 1 - total_delay * step) to rel_t0
+                        delta_dec = (rel_t0 - float(raw_onset - 1) / raw_sf) * out_sf + float(total_delay)
+                        n_ahead_core = max(1, int(math.ceil(delta_dec)) + 2 + n_forecast_extra)
+                        n_taper = max(32, int(round(2.0 * out_sf / lo)))
+                        analytic = _analytic_ar_tapered_hilbert(usable, coef, n_ahead_core, n_taper)
+                        idx_f = float(usable.size - 1) + delta_dec
+                        i0 = int(math.floor(idx_f))
+                        frac = idx_f - float(i0)
+                        if i0 < 0 or i0 + 1 >= analytic.size:
+                            res = {
+                                "phase_rad": float("nan"),
+                                "phase_deg": float("nan"),
+                                "amplitude": float("nan"),
+                                "method": "insufficient_pre_samples",
+                                "ar_order": order,
+                            }
+                        else:
+                            if frac <= 1e-9:
+                                z_at = analytic[i0]
+                                ph = float(np.angle(z_at))
+                                amp = float(np.abs(z_at))
+                            else:
+                                ph0 = float(np.angle(analytic[i0]))
+                                ph1 = float(np.angle(analytic[i0 + 1]))
+                                dph = float(np.angle(np.exp(1j * (ph1 - ph0))))
+                                ph = float(np.angle(np.exp(1j * (ph0 + frac * dph))))
+                                amp = float((1.0 - frac) * np.abs(analytic[i0]) + frac * np.abs(analytic[i0 + 1]))
+                            if not np.isfinite(amp) or amp <= 1e-12:
+                                res = {
+                                    "phase_rad": float("nan"),
+                                    "phase_deg": float("nan"),
+                                    "amplitude": float("nan"),
+                                    "method": "degenerate_zero_amplitude",
+                                    "ar_order": order,
+                                }
+                            else:
+                                res = {
+                                    "phase_rad": ph,
+                                    "phase_deg": float(wrap_deg(ph)),
+                                    "amplitude": amp,
+                                    "method": "pre_onset_fir_ar_forecast_raw_causal",
+                                    "ar_order": order,
+                                }
             ph_rows.append(
                 {
                     "recording_id": str(recording_id),
@@ -2313,118 +2798,80 @@ def compute_recording_lfp_products(
             raw_sp = clean_spans_by_channel.get(ch, common_clean_spans)
             norm_spans_by_ci[ci] = tuple((round(float(a), 6), round(float(b), 6)) for a, b in raw_sp)
 
-        def _combine_multi_span_rows(
-            span_results: list[tuple[float, list[dict[str, Any]]]]
-        ) -> list[dict[str, Any]]:
-            if not span_results:
-                return []
-            if len(span_results) == 1:
-                return span_results[0][1]
-            metric_keys = (
-                "coherence",
-                "imaginary_coherence",
-                "wpli_debiased",
-                "plv",
-                "ppc",
-                "amplitude_envelope_correlation",
-                "orth_amplitude_envelope_correlation",
-            )
-            acc: dict[tuple[str, str, str], dict[str, Any]] = {}
-            for weight_s, rows_s in span_results:
-                for r in rows_s:
-                    k = (r["channel_i"], r["channel_j"], r["band"])
-                    slot = acc.get(k)
-                    if slot is None:
-                        slot = {
-                            "channel_i": r["channel_i"],
-                            "channel_j": r["channel_j"],
-                            "band": r["band"],
-                            "n_welch_segments": 0,
-                            "volume_conduction_risk": r.get("volume_conduction_risk", volume_conduction_risk),
-                            "_num": {mk: 0.0 for mk in metric_keys},
-                            "_den": {mk: 0.0 for mk in metric_keys},
-                        }
-                        acc[k] = slot
-                    slot["n_welch_segments"] += int(r.get("n_welch_segments", 0))
-                    for mk in metric_keys:
-                        val = float(r.get(mk, np.nan))
-                        if np.isfinite(val):
-                            slot["_num"][mk] += weight_s * val
-                            slot["_den"][mk] += weight_s
-            merged_rows: list[dict[str, Any]] = []
-            for slot in acc.values():
-                row_out = {
-                    "channel_i": slot["channel_i"],
-                    "channel_j": slot["channel_j"],
-                    "band": slot["band"],
-                    "n_welch_segments": int(slot["n_welch_segments"]),
-                    "volume_conduction_risk": slot["volume_conduction_risk"],
-                }
-                for mk in metric_keys:
-                    row_out[mk] = float(slot["_num"][mk] / slot["_den"][mk]) if slot["_den"][mk] > 0.0 else np.nan
-                merged_rows.append(row_out)
-            return merged_rows
+        # Group channels by identical clean span sets so even when a subset of contacts have local artifacts,
+        # coupling runs in O(G^2) vectorized calls over unique span groups instead of O(C^2) pairwise calls!
+        groups_by_spans: dict[tuple[tuple[float, float], ...], list[int]] = {}
+        for ci in cpl_idx:
+            groups_by_spans.setdefault(norm_spans_by_ci[ci], []).append(ci)
+        span_groups = list(groups_by_spans.items())
+        ci_rank = {ci: rk for rk, ci in enumerate(cpl_idx)}
 
-        unique_span_sets = set(norm_spans_by_ci.values())
-        if len(unique_span_sets) == 1:
-            # All channels share identical clean spans -> ONE batched multi-span vectorized pass!
-            shared_spans = next(iter(unique_span_sets))
-            span_res_list: list[tuple[float, list[dict[str, Any]]]] = []
-            sub_names = [ch_list[ci] for ci in cpl_idx]
-            for s_sp, e_sp in shared_spans:
+        def _extract_valid_segs(spans_seq: Sequence[tuple[float, float]], cols_idx: list[int]) -> list[np.ndarray]:
+            out_segs: list[np.ndarray] = []
+            for s_sp, e_sp in spans_seq:
                 i0 = max(0, int(round(s_sp * sf)))
                 i1 = min(lfp_2d.shape[0], int(round(e_sp * sf)))
                 if (i1 - i0) < min_pair_frames:
                     continue
-                seg = lfp_2d[i0:i1, cpl_idx]
-                if not np.all(np.isfinite(seg)):
-                    continue
-                rows_sp = pairwise_coupling_by_band(
-                    seg,
+                seg = lfp_2d[i0:i1, cols_idx]
+                if np.all(np.isfinite(seg)):
+                    out_segs.append(seg)
+            return out_segs
+
+        # 1) Within each identical-span group (covers 100% of pairs when all clean channels share common spans)
+        for grp_spans, grp_cis in span_groups:
+            if len(grp_cis) < 2:
+                continue
+            seg_list = _extract_valid_segs(grp_spans, grp_cis)
+            if seg_list:
+                sub_names = [ch_list[ci] for ci in grp_cis]
+                for row in pairwise_coupling_by_band_multi_span(
+                    seg_list,
                     sf,
                     sub_names,
                     bands,
                     nperseg_sec=nperseg_sec,
                     edge_trim_sec=edge_trim_sec,
                     volume_conduction_risk=volume_conduction_risk,
-                )
-                if rows_sp:
-                    span_res_list.append((float(i1 - i0) / sf, rows_sp))
-            for row in _combine_multi_span_rows(span_res_list):
-                cpl_rows.append({"recording_id": str(recording_id), **row})
-        else:
-            # Heterogeneous per-channel local masks: evaluate each pair over ALL its own jointly clean spans
-            for idx_a, ci in enumerate(cpl_idx):
-                for cj in cpl_idx[idx_a + 1 :]:
-                    ch_i, ch_j = ch_list[ci], ch_list[cj]
-                    if ch_i in clean_spans_by_channel and ch_j in clean_spans_by_channel:
-                        pair_spans = intersect_intervals(clean_spans_by_channel[ch_i], clean_spans_by_channel[ch_j])
-                    else:
-                        pair_spans = list(common_clean_spans)
-                    if not pair_spans:
-                        continue
-                    pair_span_res: list[tuple[float, list[dict[str, Any]]]] = []
-                    for s_sp, e_sp in pair_spans:
-                        i0 = max(0, int(round(s_sp * sf)))
-                        i1 = min(lfp_2d.shape[0], int(round(e_sp * sf)))
-                        if (i1 - i0) < min_pair_frames:
-                            continue
-                        seg = lfp_2d[i0:i1, [ci, cj]]
-                        if not np.all(np.isfinite(seg)):
-                            continue
-                        rows_sp = pairwise_coupling_by_band(
-                            seg,
-                            sf,
-                            [ch_i, ch_j],
-                            bands,
-                            nperseg_sec=nperseg_sec,
-                            edge_trim_sec=edge_trim_sec,
-                            volume_conduction_risk=volume_conduction_risk,
-                        )
-                        if rows_sp:
-                            pair_span_res.append((float(i1 - i0) / sf, rows_sp))
-                    for row in _combine_multi_span_rows(pair_span_res):
-                        cpl_rows.append({"recording_id": str(recording_id), **row})
+                ):
+                    cpl_rows.append({"recording_id": str(recording_id), **row})
+
+        # 2) Across distinct span groups (bipartite cross-pair mask skips all redundant within-group pairs!)
+        for ga_idx in range(len(span_groups)):
+            spans_a, cis_a = span_groups[ga_idx]
+            set_a = set(cis_a)
+            for gb_idx in range(ga_idx + 1, len(span_groups)):
+                spans_b, cis_b = span_groups[gb_idx]
+                set_b = set(cis_b)
+                joint_spans = intersect_intervals(spans_a, spans_b)
+                if not joint_spans:
+                    continue
+                comb_cis = sorted([*cis_a, *cis_b], key=lambda c: ci_rank[c])
+                seg_list = _extract_valid_segs(joint_spans, comb_cis)
+                if not seg_list:
+                    continue
+                sub_names = [ch_list[ci] for ci in comb_cis]
+                cross_i: list[int] = []
+                cross_j: list[int] = []
+                for li in range(len(comb_cis)):
+                    in_a_i = comb_cis[li] in set_a
+                    for lj in range(li + 1, len(comb_cis)):
+                        if in_a_i != (comb_cis[lj] in set_a):
+                            cross_i.append(li)
+                            cross_j.append(lj)
+                if not cross_i:
+                    continue
+                for row in pairwise_coupling_by_band_multi_span(
+                    seg_list,
+                    sf,
+                    sub_names,
+                    bands,
+                    nperseg_sec=nperseg_sec,
+                    edge_trim_sec=edge_trim_sec,
+                    volume_conduction_risk=volume_conduction_risk,
+                    pair_indices=(np.asarray(cross_i, dtype=np.intp), np.asarray(cross_j, dtype=np.intp)),
+                ):
+                    cpl_rows.append({"recording_id": str(recording_id), **row})
 
     # Causal pre-onset slow-wave phase per event per channel (strictly forward-only, using un-notched raw_lfp_2d when supplied!)
     ph_rows: list[dict[str, Any]] = []
@@ -2437,7 +2884,7 @@ def compute_recording_lfp_products(
             onset_idx = int(math.floor((t0 - t0_off) * sf + 1e-9))
             for ci, ch in enumerate(ch_list):
                 ch_spans_rel = [
-                    (float(a) - t0_off, float(b) - t0_off)
+                    (float(a), float(b))
                     for a, b in clean_spans_by_channel.get(ch, [])
                 ]
                 res = pre_onset_phase(
@@ -2552,6 +2999,7 @@ def compute_spike_field_ppc(
     unit_spike_trains: Mapping[str, np.ndarray],
     curated_units_df: pd.DataFrame | None,
     regions_df: pd.DataFrame | None = None,
+    geometry_df: pd.DataFrame | None = None,
     clean_spans_by_channel: Mapping[str, Sequence[tuple[float, float]]] | None = None,
     unit_clean_spans_by_key: Mapping[str, Sequence[tuple[float, float]]] | None = None,
     bands: Mapping[str, tuple[float, float]] | None = None,
@@ -2559,11 +3007,14 @@ def compute_spike_field_ppc(
     stream_start_time_s: float = 0.0,
     min_spikes: int = 10,
     prefer_other_channel_in_region: bool = True,
+    lfp_source_domain: str = "WBC",
 ) -> pd.DataFrame:
     """Section B: Unbiased Vinck et al. (2010) Spike-Field Pairwise Phase Consistency from locked LFP traces.
 
-    Pairs each unit hierarchically: same channel -> same brain region -> recording-wide fallback,
-    evaluating strictly on jointly clean spike & LFP spans with edge trimming.
+    Pairs each unit to a SINGLE nearest deterministic LFP channel (preventing laminar 180-deg dipole
+    phase cancellation) hierarchically: same-region other channel -> same channel (including bipolar
+    constituents) -> same brain region -> recording-wide fallback. Slices strictly to paired channels
+    and streams one band at a time so 384-ch x 2h recordings use <3 GiB RAM instead of >140 GiB.
     """
     from .intervals import intersect_intervals, mask_times_to_intervals
 
@@ -2571,10 +3022,10 @@ def compute_spike_field_ppc(
         "recording_id", "unit_key", "channel_id", "lfp_pairing_scope", "band",
         "n_spikes_clean", "spike_field_ppc", "mean_phase_rad", "mean_phase_deg", "resultant_length",
     ]
-    if lfp_2d.size == 0 or not channel_ids or not unit_spike_trains:
+    raw_lfp = np.asarray(lfp_2d)
+    if raw_lfp.size == 0 or raw_lfp.ndim != 2 or not channel_ids or not unit_spike_trains:
         return pd.DataFrame(columns=cols)
-    arr = np.asarray(lfp_2d, dtype=np.float64)
-    n_samples, n_ch = arr.shape
+    n_samples, _ = raw_lfp.shape
     ch_list = [str(c) for c in channel_ids]
     ch_to_idx = {c: i for i, c in enumerate(ch_list)}
     t0_off = float(stream_start_time_s) if np.isfinite(float(stream_start_time_s)) else 0.0
@@ -2590,6 +3041,7 @@ def compute_spike_field_ppc(
             "alpha_8_12": (8.0, 12.0),
             "beta_12_30": (12.0, 30.0),
             "low_gamma_30_45": (30.0, 45.0),
+            "high_gamma_55_90": (55.0, 90.0),
         }
     )
     nyq = float(sf) / 2.0
@@ -2597,23 +3049,72 @@ def compute_spike_field_ppc(
     if not valid_bands:
         return pd.DataFrame(columns=cols)
 
-    # Map channels -> region (recording-specific precedence)
-    ch_reg: dict[str, str] = {}
+    lfp_dom_norm = str(lfp_source_domain or "WBC").strip().upper()
+    wbc_ch_reg: dict[str, str] = {}
+    lfp_unipolar_reg: dict[str, str] = {}
     if regions_df is not None and not regions_df.empty and {"channel_id", "region"} <= set(regions_df.columns):
         r_all = regions_df.copy()
         if "recording_id" in r_all.columns:
-            r_rec = r_all.loc[r_all["recording_id"].astype(str).str.strip() == str(recording_id)]
             r_glob = r_all.loc[r_all["recording_id"].fillna("").astype(str).str.strip() == ""]
-            for src_df in (r_glob, r_rec):
-                for r in src_df.itertuples(index=False):
-                    reg_s = str(getattr(r, "region", "") or "").strip()
-                    if reg_s:
-                        ch_reg[str(getattr(r, "channel_id", "")).strip()] = reg_s
+            r_rec = r_all.loc[r_all["recording_id"].astype(str).str.strip() == str(recording_id)]
+            src_dfs = (r_glob, r_rec)
         else:
-            for r in r_all.itertuples(index=False):
+            src_dfs = (r_all,)
+        has_stream_col = "stream_id" in r_all.columns
+        for src_df in src_dfs:
+            for r in src_df.itertuples(index=False):
+                cid = str(getattr(r, "channel_id", "") or "").strip()
                 reg_s = str(getattr(r, "region", "") or "").strip()
-                if reg_s:
-                    ch_reg[str(getattr(r, "channel_id", "")).strip()] = reg_s
+                if not cid or not reg_s:
+                    continue
+                if has_stream_col:
+                    st_raw = getattr(r, "stream_id", "")
+                    st_s = "" if (st_raw is None or (isinstance(st_raw, float) and np.isnan(st_raw))) else str(st_raw).strip().upper()
+                else:
+                    st_s = ""
+                if st_s in {"", "WBC"}:
+                    wbc_ch_reg[cid] = reg_s
+                if lfp_dom_norm == "LFP":
+                    if st_s in {"", "LFP"}:
+                        lfp_unipolar_reg[cid] = reg_s
+                else:
+                    if st_s in {"", "WBC"}:
+                        lfp_unipolar_reg[cid] = reg_s
+
+    def _split_lfp_constituents(ch_s: str, known: set[str]) -> list[str]:
+        if "-" not in ch_s or ch_s in known:
+            return [ch_s]
+        for idx_c, char in enumerate(ch_s):
+            if char == "-":
+                left = ch_s[:idx_c].strip()
+                right = ch_s[idx_c + 1 :].strip()
+                if left and right and (left in known and right in known):
+                    return [left, right]
+        for idx_c, char in enumerate(ch_s):
+            if char == "-":
+                left = ch_s[:idx_c].strip()
+                right = ch_s[idx_c + 1 :].strip()
+                if left and right and (left in known or right in known):
+                    return [left, right]
+        parts = [p.strip() for p in ch_s.split("-") if p.strip()]
+        return parts or [ch_s]
+
+    geom_xy: dict[str, tuple[float, float]] = {}
+    if geometry_df is not None and not geometry_df.empty and {"channel_id", "x_um", "y_um"} <= set(geometry_df.columns):
+        g_all = geometry_df.copy()
+        if "recording_id" in g_all.columns:
+            g_glob = g_all.loc[g_all["recording_id"].astype(object).where(g_all["recording_id"].notna(), "").astype(str).str.strip() == ""]
+            g_rec = g_all.loc[g_all["recording_id"].astype(str).str.strip() == str(recording_id)]
+            g_srcs = (g_glob, g_rec)
+        else:
+            g_srcs = (g_all,)
+        for g_src in g_srcs:
+            for r_g in g_src.itertuples(index=False):
+                cid_g = str(getattr(r_g, "channel_id", "") or "").strip()
+                xv = float(getattr(r_g, "x_um", np.nan))
+                yv = float(getattr(r_g, "y_um", np.nan))
+                if cid_g and np.isfinite(xv) and np.isfinite(yv):
+                    geom_xy[cid_g] = (xv, yv)
 
     unit_ch_map: dict[str, str] = {}
     if curated_units_df is not None and not curated_units_df.empty and "unit_key" in curated_units_df.columns:
@@ -2623,65 +3124,76 @@ def compute_spike_field_ppc(
             if uk_s and pk_c:
                 unit_ch_map[uk_s] = pk_c
 
-    # Precompute band-passed Hilbert phase on clean-interpolated traces (preventing masked artifact ringing!)
-    n_fft = int(sp_fft.next_fast_len(n_samples))
-    phase_by_band: dict[str, np.ndarray] = {}
-    work_arr = np.where(np.isfinite(arr), arr, np.nan).astype(np.float64, copy=True)
-    if clean_spans_by_channel is not None:
-        idx_axis = np.arange(n_samples, dtype=np.float64)
-        for ci, ch in enumerate(ch_list):
-            c_spans = clean_spans_by_channel.get(ch)
-            if c_spans is None:
-                continue
-            good_mask = np.zeros(n_samples, dtype=bool)
-            for cs, ce in c_spans:
-                i0 = max(0, int(math.floor((float(cs) - t0_off) * float(sf))))
-                i1 = min(n_samples, int(math.ceil((float(ce) - t0_off) * float(sf))))
-                if i1 > i0:
-                    good_mask[i0:i1] = True
-            good_mask &= np.isfinite(work_arr[:, ci])
-            if not good_mask.all():
-                if good_mask.any():
-                    work_arr[~good_mask, ci] = np.interp(idx_axis[~good_mask], idx_axis[good_mask], work_arr[good_mask, ci])
-                else:
-                    work_arr[:, ci] = 0.0
-    if not np.isfinite(work_arr).all():
-        work_arr = np.where(np.isfinite(work_arr), work_arr, 0.0)
-    for bname, (lo, hi) in valid_bands.items():
-        sos = signal.butter(4, [max(lo, 1e-6) / nyq, min(hi, 0.99 * nyq) / nyq], btype="bandpass", output="sos")
-        bp = signal.sosfiltfilt(sos, work_arr, axis=0)
-        phase_by_band[bname] = np.angle(signal.hilbert(bp, N=n_fft, axis=0)[:n_samples, :]).astype(np.float32)
+    known_unipolar = set(lfp_unipolar_reg.keys()) | set(wbc_ch_reg.keys()) | set(geom_xy.keys()) | set(unit_ch_map.values())
+    constituents_by_lfp: dict[str, list[str]] = {c: _split_lfp_constituents(c, known_unipolar) for c in ch_list}
+    lfp_ch_reg: dict[str, str] = {}
+    for c in ch_list:
+        if c in lfp_unipolar_reg:
+            lfp_ch_reg[c] = lfp_unipolar_reg[c]
+            continue
+        parts = constituents_by_lfp[c]
+        part_regs = [lfp_unipolar_reg.get(p, "") for p in parts]
+        if part_regs and all(part_regs) and len(set(part_regs)) == 1:
+            lfp_ch_reg[c] = part_regs[0]
+
+    def _ch_xy(ch_s: str) -> tuple[float, float] | None:
+        if ch_s in geom_xy:
+            return geom_xy[ch_s]
+        pts = [geom_xy[p] for p in constituents_by_lfp.get(ch_s, [ch_s]) if p in geom_xy]
+        if pts:
+            return (float(np.mean([p[0] for p in pts])), float(np.mean([p[1] for p in pts])))
+        return None
+
+    def _select_nearest_single(candidates: list[str], anchor_ch: str, anchor_idx: int | None) -> str:
+        if len(candidates) == 1:
+            return candidates[0]
+        anchor_xy = _ch_xy(anchor_ch) if anchor_ch else None
+        if anchor_xy is not None:
+            cand_xy = [(c, _ch_xy(c)) for c in candidates]
+            if all(xy is not None for _, xy in cand_xy):
+                ranked = sorted(
+                    cand_xy,
+                    key=lambda item: (math.hypot(item[1][0] - anchor_xy[0], item[1][1] - anchor_xy[1]), ch_to_idx[item[0]]),  # type: ignore[index]
+                )
+                return ranked[0][0]
+        if anchor_idx is not None:
+            ranked_i = sorted(candidates, key=lambda c: (abs(ch_to_idx[c] - anchor_idx), ch_to_idx[c]))
+            return ranked_i[0]
+        return candidates[0]
 
     trim_s = max(0.0, float(edge_trim_sec))
-    rows: list[dict[str, Any]] = []
+    unit_plan: list[tuple[str, str, str, int, np.ndarray]] = []
+    used_ch_set: set[int] = set()
     for uk, raw_sp in unit_spike_trains.items():
         uk_s = str(uk)
         u_ch = unit_ch_map.get(uk_s, "")
+        u_reg = wbc_ch_reg.get(u_ch, "")
+        same_ch_matches = [c for c in ch_list if u_ch and (c == u_ch or u_ch in constituents_by_lfp[c])]
+        anchor_idx: int | None = ch_to_idx[same_ch_matches[0]] if same_ch_matches else None
         other_same_reg = (
-            [c for c in ch_list if c != u_ch and ch_reg.get(c) == ch_reg[u_ch]]
-            if (prefer_other_channel_in_region and u_ch in ch_reg)
+            [
+                c
+                for c in ch_list
+                if lfp_ch_reg.get(c) == u_reg and c != u_ch and u_ch not in constituents_by_lfp[c]
+            ]
+            if (prefer_other_channel_in_region and u_reg)
             else []
         )
         if other_same_reg:
-            target_ch = other_same_reg[0]
+            target_ch = _select_nearest_single(other_same_reg, u_ch, anchor_idx)
             scope = "same_region_other_channel"
-            target_indices = [ch_to_idx[c] for c in other_same_reg]
-        elif u_ch in ch_to_idx:
-            target_ch = u_ch
+        elif same_ch_matches:
+            target_ch = same_ch_matches[0]
             scope = "same_channel"
-            target_indices = [ch_to_idx[u_ch]]
-        elif u_ch in ch_reg and any(ch_reg.get(c) == ch_reg[u_ch] for c in ch_list):
-            reg_u = ch_reg[u_ch]
-            same_reg_chs = [c for c in ch_list if ch_reg.get(c) == reg_u]
-            target_ch = same_reg_chs[0]
+        elif u_reg and any(lfp_ch_reg.get(c) == u_reg for c in ch_list):
+            same_reg_chs = [c for c in ch_list if lfp_ch_reg.get(c) == u_reg]
+            target_ch = _select_nearest_single(same_reg_chs, u_ch, anchor_idx)
             scope = "same_region"
-            target_indices = [ch_to_idx[c] for c in same_reg_chs]
         else:
-            target_ch = ch_list[0]
+            target_ch = _select_nearest_single(ch_list, u_ch, anchor_idx)
             scope = "recording_fallback"
-            target_indices = [0]
+        target_idx = ch_to_idx[target_ch]
 
-        # Build jointly clean trimmed spans for unit & paired LFP channel(s)
         u_spans = (
             list(unit_clean_spans_by_key.get(uk_s, [(t0_off, t0_off + dur_s)]))
             if unit_clean_spans_by_key is not None
@@ -2689,9 +3201,8 @@ def compute_spike_field_ppc(
         )
         joint_spans = list(u_spans)
         if clean_spans_by_channel is not None:
-            for ti in target_indices:
-                c_sp = clean_spans_by_channel.get(ch_list[ti], [(t0_off, t0_off + dur_s)])
-                joint_spans = intersect_intervals(joint_spans, c_sp)
+            c_sp = clean_spans_by_channel.get(target_ch, [(t0_off, t0_off + dur_s)])
+            joint_spans = intersect_intervals(joint_spans, c_sp)
         trimmed_spans = [(a + trim_s, b - trim_s) for a, b in joint_spans if (b - a) > 2.0 * trim_s]
 
         sp_times = np.sort(np.asarray(raw_sp, dtype=float))
@@ -2701,52 +3212,122 @@ def compute_spike_field_ppc(
             clean_sp = np.empty(0, dtype=float)
         sp_idx = np.round((clean_sp - t0_off) * float(sf)).astype(int)
         sp_idx = sp_idx[(sp_idx >= 0) & (sp_idx < n_samples)]
-        n_clean = int(sp_idx.size)
+        unit_plan.append((uk_s, target_ch, scope, target_idx, sp_idx))
+        if sp_idx.size >= int(min_spikes):
+            used_ch_set.add(target_idx)
 
+    used_indices = sorted(used_ch_set)
+    units_by_target: dict[int, list[tuple[str, str, str, int, np.ndarray]]] = {}
+    insufficient_units: list[tuple[str, str, str, int, np.ndarray]] = []
+    for item_u in unit_plan:
+        if item_u[4].size >= int(min_spikes):
+            units_by_target.setdefault(item_u[3], []).append(item_u)
+        else:
+            insufficient_units.append(item_u)
+
+    n_fft = int(sp_fft.next_fast_len(n_samples))
+    rows_by_unit: dict[str, list[dict[str, Any]]] = {uk_s: [] for uk_s, _, _, _, _ in unit_plan}
+    for uk_s, target_ch, scope, _, sp_idx in insufficient_units:
+        n_clean = int(sp_idx.size)
         for bname in valid_bands:
-            if n_clean < int(min_spikes):
-                rows.append(
-                    {
-                        "recording_id": str(recording_id),
-                        "unit_key": uk_s,
-                        "channel_id": target_ch,
-                        "lfp_pairing_scope": scope,
-                        "band": bname,
-                        "n_spikes_clean": n_clean,
-                        "spike_field_ppc": np.nan,
-                        "mean_phase_rad": np.nan,
-                        "mean_phase_deg": np.nan,
-                        "resultant_length": np.nan,
-                    }
-                )
-                continue
-            ph_mat = phase_by_band[bname][sp_idx, :][:, target_indices]  # (n_clean, k_ch)
-            if ph_mat.shape[1] == 1:
-                ph_vec = ph_mat[:, 0].astype(np.float64)
-            else:
-                z_ch = np.mean(np.exp(1j * ph_mat.astype(np.float64)), axis=1)
-                ok_r = np.abs(z_ch) >= 1e-6
-                ph_vec = np.angle(z_ch[ok_r])
-            if ph_vec.size < int(min_spikes):
-                ppc_v = mean_ph = mean_deg = r_len = np.nan
-            else:
-                ppc_v = pairwise_phase_consistency(ph_vec)
-                z_mean = np.mean(np.exp(1j * ph_vec))
-                r_len = float(np.abs(z_mean))
-                mean_ph = float(np.angle(z_mean)) if r_len >= 1e-9 else np.nan
-                mean_deg = float(wrap_deg(mean_ph)) if np.isfinite(mean_ph) else np.nan
-            rows.append(
+            rows_by_unit[uk_s].append(
                 {
                     "recording_id": str(recording_id),
                     "unit_key": uk_s,
                     "channel_id": target_ch,
                     "lfp_pairing_scope": scope,
                     "band": bname,
-                    "n_spikes_clean": int(ph_vec.size),
-                    "spike_field_ppc": ppc_v,
-                    "mean_phase_rad": mean_ph,
-                    "mean_phase_deg": mean_deg,
-                    "resultant_length": r_len,
+                    "n_spikes_clean": n_clean,
+                    "spike_field_ppc": np.nan,
+                    "mean_phase_rad": np.nan,
+                    "mean_phase_deg": np.nan,
+                    "resultant_length": np.nan,
                 }
             )
+
+    # Stream in channel batches (<=16 channels at a time) so 384-ch x 2h stays <2 GiB RAM!
+    ppc_ch_batch = 16
+    idx_axis = np.arange(n_samples, dtype=np.float64) if (used_indices and clean_spans_by_channel is not None) else None
+    sos_by_band = {
+        bname: signal.butter(4, [max(lo, 1e-6) / nyq, min(hi, 0.99 * nyq) / nyq], btype="bandpass", output="sos")
+        for bname, (lo, hi) in valid_bands.items()
+    }
+    for b0 in range(0, len(used_indices), ppc_ch_batch):
+        batch_orig = used_indices[b0 : b0 + ppc_ch_batch]
+        work_batch = np.asarray(raw_lfp[:, batch_orig], dtype=np.float64)
+        work_batch = np.where(np.isfinite(work_batch), work_batch, np.nan)
+        invalid_cols = np.zeros(len(batch_orig), dtype=bool)
+        for loc_i, orig_i in enumerate(batch_orig):
+            fin_col = np.isfinite(work_batch[:, loc_i])
+            if not fin_col.any() or float(np.max(work_batch[fin_col, loc_i]) - np.min(work_batch[fin_col, loc_i])) <= 1e-12:
+                invalid_cols[loc_i] = True
+        if clean_spans_by_channel is not None and idx_axis is not None:
+            for loc_i, orig_i in enumerate(batch_orig):
+                ch = ch_list[orig_i]
+                c_spans = clean_spans_by_channel.get(ch)
+                if c_spans is None:
+                    continue
+                good_mask = np.zeros(n_samples, dtype=bool)
+                for cs, ce in c_spans:
+                    i0 = max(0, int(math.floor((float(cs) - t0_off) * float(sf))))
+                    i1 = min(n_samples, int(math.ceil((float(ce) - t0_off) * float(sf))))
+                    if i1 > i0:
+                        good_mask[i0:i1] = True
+                good_mask &= np.isfinite(work_batch[:, loc_i])
+                if not good_mask.all():
+                    if good_mask.any():
+                        work_batch[~good_mask, loc_i] = np.interp(
+                            idx_axis[~good_mask], idx_axis[good_mask], work_batch[good_mask, loc_i]
+                        )
+                    else:
+                        work_batch[:, loc_i] = 0.0
+                        invalid_cols[loc_i] = True
+        if not np.isfinite(work_batch).all():
+            work_batch = np.where(np.isfinite(work_batch), work_batch, 0.0)
+        for loc_i in range(len(batch_orig)):
+            if not invalid_cols[loc_i] and float(np.ptp(work_batch[:, loc_i])) <= 1e-12:
+                invalid_cols[loc_i] = True
+        work_batch -= np.mean(work_batch, axis=0, keepdims=True)
+        if invalid_cols.any():
+            work_batch[:, invalid_cols] = 0.0
+
+        for bname, sos in sos_by_band.items():
+            bp = signal.sosfiltfilt(sos, work_batch, axis=0)
+            ana = signal.hilbert(bp, N=n_fft, axis=0)[:n_samples, :]
+            band_phase = np.where(np.abs(ana) > 1e-12, np.angle(ana), np.nan).astype(np.float32)
+            if invalid_cols.any():
+                band_phase[:, invalid_cols] = np.nan
+            del bp, ana
+            for loc_i, orig_i in enumerate(batch_orig):
+                for uk_s, target_ch, scope, _, sp_idx in units_by_target.get(orig_i, ()):
+                    ph_vec = band_phase[sp_idx, loc_i].astype(np.float64)
+                    ph_vec = ph_vec[np.isfinite(ph_vec)]
+                    if ph_vec.size < int(min_spikes):
+                        ppc_v = mean_ph = mean_deg = r_len = np.nan
+                    else:
+                        ppc_v = pairwise_phase_consistency(ph_vec)
+                        z_mean = np.mean(np.exp(1j * ph_vec))
+                        r_len = float(np.abs(z_mean))
+                        mean_ph = float(np.angle(z_mean)) if r_len >= 1e-9 else np.nan
+                        mean_deg = float(wrap_deg(mean_ph)) if np.isfinite(mean_ph) else np.nan
+                    rows_by_unit[uk_s].append(
+                        {
+                            "recording_id": str(recording_id),
+                            "unit_key": uk_s,
+                            "channel_id": target_ch,
+                            "lfp_pairing_scope": scope,
+                            "band": bname,
+                            "n_spikes_clean": int(ph_vec.size),
+                            "spike_field_ppc": ppc_v,
+                            "mean_phase_rad": mean_ph,
+                            "mean_phase_deg": mean_deg,
+                            "resultant_length": r_len,
+                        }
+                    )
+            del band_phase
+        del work_batch
+
+    rows: list[dict[str, Any]] = []
+    for uk_s, _, _, _, _ in unit_plan:
+        rows.extend(rows_by_unit[uk_s])
     return pd.DataFrame(rows, columns=cols) if rows else pd.DataFrame(columns=cols)

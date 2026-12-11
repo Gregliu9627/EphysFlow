@@ -1,4 +1,4 @@
-# Default configuration for EphysFlow v2.0.1 (in-vivo electrophysiology)
+# Default configuration for EphysFlow v2.0.2 (in-vivo electrophysiology)
 project:
   random_seed: 1729
   minimum_n_for_test: 6
@@ -16,7 +16,7 @@ qc:
   max_audit_channels: 32
   dead_rms_absolute: null  # optional absolute threshold in native units
   wbc_max_stuck_sample_fraction: 0.10
-  lfp_max_stuck_sample_fraction: 0.10
+  lfp_max_stuck_sample_fraction: 0.35
   # Closed-loop bad-channel demotion (prevents one unstable contact from blanking shared time)
   closed_loop_max_local_bad_fraction: 0.05
   closed_loop_max_noise_drift_fraction: 0.25
@@ -33,6 +33,7 @@ qc:
   lfp_shared_min_channels: 2
   lfp_shared_min_fraction: 0.25
   mask_padding_sec: 0.5
+  spike_low_hz: null  # optional override; null inherits filtering.spike_low_hz (300 Hz)
   line_noise_freqs_hz: [50.0, 60.0]
 
 drift_audit:
@@ -40,6 +41,8 @@ drift_audit:
   amplitude_drop_warn_fraction: 0.14
   noise_drift_warn_fraction: 0.25
   max_channels: 32
+  spike_low_hz: null  # optional override; null inherits filtering.spike_low_hz (300 Hz)
+  mask_padding_sec: null  # optional override; null inherits qc.mask_padding_sec (0.5 s)
 
 filtering:
   spike_low_hz: 300.0
@@ -65,7 +68,9 @@ sorting:
   enable_channel_mua: true  # extract channel-level MUA fallback stream on usable contacts
   kilosort4_do_car: false  # ALWAYS false; referencing is explicit in ephysflow.reference
   kilosort4_do_correction: true
+  kilosort4_nblocks: null  # optional explicit Kilosort4 drift nblocks (e.g. 5 on 384-ch probes; 0 auto-applied for <16 ch)
   kilosort4_torch_device: auto
+  n_jobs: 1  # CPU jobs for binary cache saving and MountainSort5
 
 events:
   min_bin_valid_fraction: 0.20
@@ -78,6 +83,7 @@ curation:
   presence_bin_sec: 60.0
   strict_min_snr: 3.0
   strict_max_isi_violation_ratio: 0.01
+  strict_max_isi_violation_fraction: 0.02
   strict_min_presence_ratio: 0.5
   strict_max_amplitude_cutoff: 0.1
   strict_min_isolation_distance: 20.0

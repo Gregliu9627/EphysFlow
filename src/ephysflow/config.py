@@ -56,10 +56,13 @@ def _validate_user_config_keys(
 def _deep_merge(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]:
     merged = deepcopy(base)
     for key, value in override.items():
-        if isinstance(value, dict) and isinstance(merged.get(key), dict):
-            merged[key] = _deep_merge(merged[key], value)
-        else:
-            merged[key] = deepcopy(value)
+        if isinstance(merged.get(key), dict):
+            if value is None:
+                continue
+            if isinstance(value, dict):
+                merged[key] = _deep_merge(merged[key], value)
+                continue
+        merged[key] = deepcopy(value)
     return merged
 
 
@@ -119,7 +122,8 @@ def load_config(
     resolved = resolve_config_path(path, base_dir=base_dir)
     if resolved == bundled_config_path("default.yaml").resolve():
         return defaults
-    user_cfg = yaml.safe_load(resolved.read_text(encoding="utf-8")) or {}
+    raw_user_cfg = yaml.safe_load(resolved.read_text(encoding="utf-8"))
+    user_cfg = {} if raw_user_cfg is None else raw_user_cfg
     if not isinstance(user_cfg, dict):
         raise ValueError(f"Config YAML must be a mapping, got {type(user_cfg).__name__}")
     _validate_user_config_keys(defaults, user_cfg)

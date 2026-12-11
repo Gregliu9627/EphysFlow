@@ -12,8 +12,9 @@ Enforces fail-closed gates on:
 
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
 from pathlib import Path
-from typing import Any, Mapping, Sequence
+from typing import Any
 
 import numpy as np
 import pandas as pd
@@ -62,6 +63,7 @@ _CSV_STRING_DTYPES: dict[str, Any] = {
         "wbc_file_format",
         "lfp_file_format",
         "wb_input_reference",
+        "spkc_input_reference",
         "lfp_input_reference",
         # Biological replicate / label identifiers MUST stay strings (e.g. animal IDs "001".."006"
         # must never be coerced to integers 1..6 when a CSV twin is read back).
@@ -109,7 +111,18 @@ def read_table(path: str | Path) -> pd.DataFrame:
     if suf == ".parquet":
         return pd.read_parquet(p)
     if suf in {".csv", ".tsv"}:
-        if p.stat().st_size == 0 or not p.read_text(encoding="utf-8", errors="ignore").strip():
+        if p.stat().st_size == 0:
+            return pd.DataFrame()
+        has_non_ws = False
+        with p.open("rb") as fh:
+            while True:
+                chunk_b = fh.read(4096)
+                if not chunk_b:
+                    break
+                if chunk_b.strip():
+                    has_non_ws = True
+                    break
+        if not has_non_ws:
             return pd.DataFrame()
         sep = "\t" if suf == ".tsv" else ","
         # Preserve literal text identifiers such as "NA" or "NULL" in CSV readback while
@@ -211,6 +224,8 @@ def validate_hardware_sorting_contract(
             seen: set[str] = set()
             for tt_id, members in tt_map.items():
                 clean = [str(m).strip() for m in members if str(m).strip()]
+                if not clean:
+                    err("EMPTY_TETRODE_GROUP", f"Tetrode {tt_id!r} is empty.")
                 if len(clean) != len(set(clean)):
                     err("DUPLICATE_CHANNEL_IN_TETRODE", f"Tetrode {tt_id!r} contains duplicate channel IDs.")
                 if not allow_irregular_tetrode_groups and len(clean) != 4:
@@ -229,6 +244,8 @@ def validate_hardware_sorting_contract(
             clean = [str(m).strip() for m in members if str(m).strip()]
             if not clean:
                 err("EMPTY_SORTING_GROUP", f"Sorting group {sg_id!r} is empty.")
+            if len(clean) != len(set(clean)):
+                err("DUPLICATE_CHANNEL_IN_SORTING_GROUP", f"Sorting group {sg_id!r} contains duplicate channel IDs.")
             overlap = seen_sg & set(clean)
             if overlap:
                 err("OVERLAPPING_SORTING_GROUPS", f"Sorting groups cannot overlap; shared channel(s): {sorted(overlap)}.")
@@ -247,7 +264,11 @@ def validate_hardware_sorting_contract(
 
     if ref != "none" and scope == "local_geometry" and spike_reference_local_radius_um is not None:
         rad_ok = False
-        if isinstance(spike_reference_local_radius_um, (list, tuple)) and len(spike_reference_local_radius_um) == 2:
+        if (
+            isinstance(spike_reference_local_radius_um, Sequence)
+            and not isinstance(spike_reference_local_radius_um, (str, bytes))
+            and len(spike_reference_local_radius_um) == 2
+        ):
             try:
                 r_in, r_out = float(spike_reference_local_radius_um[0]), float(spike_reference_local_radius_um[1])
                 rad_ok = bool(np.isfinite(r_in) and np.isfinite(r_out) and 0.0 <= r_in < r_out)
@@ -272,8 +293,10 @@ def validate_hardware_sorting_contract(
             overlaps_found = False
             for rg_id, members in rg_map.items():
                 clean = [str(m).strip() for m in members if str(m).strip()]
-                if len(clean) < 2:
-                    err("UNDERPOPULATED_REFERENCE_GROUP", f"Reference group {rg_id!r} needs >=2 contacts.")
+                if len(clean) != len(set(clean)):
+                    err("DUPLICATE_CHANNEL_IN_REFERENCE_GROUP", f"Reference group {rg_id!r} contains duplicate channel IDs.")
+                if len(set(clean)) < 2:
+                    err("UNDERPOPULATED_REFERENCE_GROUP", f"Reference group {rg_id!r} needs >=2 distinct contacts.")
                 if seen_rg & set(clean):
                     overlaps_found = True
                 seen_rg.update(clean)
@@ -288,8 +311,33 @@ def validate_hardware_sorting_contract(
                         "MISSING_SORTING_REFERENCE_MAP",
                         "Overlapping reference groups require an explicit sorting_reference_map assigning each sorting job to one reference group.",
                     )
+            if sorting_reference_map:
+                unknown_rgs = sorted({str(v).strip() for v in sorting_reference_map.values() if str(v).strip() not in rg_map})
+                if unknown_rgs:
+                    err(
+                        "UNKNOWN_SORTING_REFERENCE_TARGET",
+                        f"sorting_reference_map references unknown reference group(s): {unknown_rgs}.",
+                    )
+                expected_jobs = set((tetrode_groups or {}).keys()) if mode == "tetrode" else set((sorting_groups or {}).keys())
+                if expected_jobs:
+                    missing_jobs = sorted(expected_jobs - {str(k).strip() for k in sorting_reference_map.keys()})
+                    if missing_jobs:
+                        err(
+                            "INCOMPLETE_SORTING_REFERENCE_MAP",
+                            f"sorting_reference_map omits sorting job(s): {missing_jobs}.",
+                        )
 
     return errors
+
+
+VALID_OFFLINE_REFERENCES: frozenset[str] = frozenset(
+    {"none", "car", "cmr", "bipolar_adjacent", "local_laplacian_1d"}
+)
+
+
+def _clean_str_series(series: pd.Series, fill: str = "") -> pd.Series:
+    """Safely normalize any pandas Series (including nullable Int64/Float64/boolean/category) to stripped strings."""
+    return series.astype(object).where(series.notna(), fill).astype(str).str.strip()
 
 
 def validate_input_reference_status(
@@ -299,16 +347,20 @@ def validate_input_reference_status(
     allow_rereference_nonnative_input: bool = False,
     context: str = "stream",
 ) -> dict[str, Any]:
-    """Fail closed before offline CAR/CMR unless stream acquisition status proves `hardware_native`."""
+    """Fail closed before offline spatial re-referencing unless stream acquisition status proves `hardware_native`."""
     status = str(input_reference or "unknown").strip().lower() or "unknown"
     if status not in VALID_INPUT_REFERENCES:
         raise ValueError(
             f"{context}: invalid input_reference={input_reference!r}; expected one of {sorted(VALID_INPUT_REFERENCES)}"
         )
-    off_ref = str(offline_reference or "none").strip().lower()
+    off_ref = str(offline_reference or "none").strip().lower() or "none"
+    if off_ref not in VALID_OFFLINE_REFERENCES:
+        raise ValueError(
+            f"{context}: invalid offline_reference={offline_reference!r}; expected one of {sorted(VALID_OFFLINE_REFERENCES)}"
+        )
     override_used = False
     warning = ""
-    if off_ref in {"car", "cmr"} and status != "hardware_native":
+    if off_ref != "none" and status != "hardware_native":
         if not allow_rereference_nonnative_input:
             raise ValueError(
                 f"{context}: offline {off_ref.upper()} is refused for input_reference={status!r}. "
@@ -332,6 +384,8 @@ def validate_analysis_contracts(
     experimental_design: str | None = None,
     recording_is_animal: bool = False,
     epochs: pd.DataFrame | None = None,
+    regions: pd.DataFrame | None = None,
+    geometry: pd.DataFrame | None = None,
     require_source_files: bool = False,
     base_dir: Path | None = None,
 ) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, dict[str, Any]]:
@@ -359,8 +413,8 @@ def validate_analysis_contracts(
             if req not in rec.columns:
                 add_issue("error", "MISSING_COLUMN", f"recordings table missing required column {req!r}.")
         if {"recording_id", "group"} <= set(rec.columns):
-            rec["recording_id"] = rec["recording_id"].fillna("").astype(str).str.strip()
-            rec["group"] = rec["group"].fillna("").astype(str).str.strip()
+            rec["recording_id"] = _clean_str_series(rec["recording_id"])
+            rec["group"] = _clean_str_series(rec["group"])
             if rec["recording_id"].eq("").any():
                 add_issue("error", "BLANK_RECORDING_ID", "recordings contains empty recording_id values.")
             if rec["recording_id"].duplicated().any():
@@ -371,7 +425,7 @@ def validate_analysis_contracts(
 
             # Biological replicate (animal_id) contract: all-or-none, never silent fallback
             has_col = "animal_id" in rec.columns
-            animal_series = rec["animal_id"].fillna("").astype(str).str.strip() if has_col else pd.Series("", index=rec.index)
+            animal_series = _clean_str_series(rec["animal_id"]) if has_col else pd.Series("", index=rec.index)
             any_filled = bool(animal_series.ne("").any())
             all_filled = bool(animal_series.ne("").all()) and len(rec) > 0
 
@@ -401,18 +455,21 @@ def validate_analysis_contracts(
                     )
                 if design == "paired":
                     n_groups = int(rec["group"].nunique())
-                    if n_groups != 2:
+                    if n_groups < 2:
                         add_issue(
                             "error",
                             "PAIRED_REQUIRES_TWO_GROUPS",
-                            f"Paired design requires exactly 2 groups; found {n_groups}.",
+                            f"Paired design requires at least 2 groups/conditions; found {n_groups}.",
                         )
-                    elif not (groups_per_animal == 2).all():
-                        incomplete = sorted(groups_per_animal[groups_per_animal != 2].index.tolist())
+                    elif not (groups_per_animal == n_groups).all():
+                        incomplete = sorted(groups_per_animal[groups_per_animal != n_groups].index.tolist())
+                        n_complete_animals = int((groups_per_animal == n_groups).sum())
+                        sev_inc = "error" if n_complete_animals < 2 else "warning"
                         add_issue(
-                            "error",
+                            sev_inc,
                             "INCOMPLETE_PAIRED_ANIMALS",
-                            f"Paired design requires every animal in both groups; incomplete animal(s): {incomplete}.",
+                            f"Paired design has incomplete animal(s) missing one or more of {n_groups} conditions: "
+                            f"{incomplete} ({n_complete_animals} complete animal(s) retained for paired tests).",
                         )
             else:
                 if design == "paired":
@@ -433,7 +490,7 @@ def validate_analysis_contracts(
             # Check stream input reference controlled vocabulary if present
             for ref_col in ("wb_input_reference", "spkc_input_reference", "lfp_input_reference"):
                 if ref_col in rec.columns:
-                    vals = rec[ref_col].fillna("unknown").astype(str).str.strip().str.lower().replace("", "unknown")
+                    vals = _clean_str_series(rec[ref_col], "unknown").str.lower().replace("", "unknown")
                     bad_refs = sorted(set(vals) - VALID_INPUT_REFERENCES)
                     if bad_refs:
                         add_issue(
@@ -452,7 +509,7 @@ def validate_analysis_contracts(
                         found_any = False
                         for pc in path_cols:
                             raw_v = getattr(row, pc, None)
-                            if raw_v is None or (isinstance(raw_v, float) and np.isnan(raw_v)) or not str(raw_v).strip():
+                            if raw_v is None or pd.isna(raw_v) or not str(raw_v).strip():
                                 continue
                             found_any = True
                             p = Path(str(raw_v).strip()).expanduser()
@@ -474,30 +531,31 @@ def validate_analysis_contracts(
                 "events table must have recording_id, event_name (or mapped_event_name), and event_time_s (or event_time_sec).",
             )
         else:
-            ev["recording_id"] = ev["recording_id"].astype(str).str.strip()
-            ev["event_name"] = ev[ev_name_col].astype(str).str.strip()
-            ev["event_time_s"] = pd.to_numeric(ev[ev_time_col], errors="coerce")
+            ev["recording_id"] = _clean_str_series(ev["recording_id"])
+            ev["event_name"] = _clean_str_series(ev[ev_name_col])
+            ev_t_arr = pd.to_numeric(ev[ev_time_col], errors="coerce").to_numpy(dtype=float, na_value=np.nan)
+            ev["event_time_s"] = ev_t_arr
             if ev["event_name"].eq("").any() or ev["event_name"].str.upper().str.startswith("UNCONFIRMED").any():
                 add_issue("error", "UNCONFIRMED_EVENT_NAME", "events table contains blank or UNCONFIRMED event_name values.")
-            if ev["event_time_s"].isna().any() or (ev["event_time_s"] < 0).any():
-                add_issue("error", "INVALID_EVENT_TIMES", "events table contains NaN or negative event times.")
+            if (~np.isfinite(ev_t_arr)).any() or (ev_t_arr < 0).any():
+                add_issue("error", "INVALID_EVENT_TIMES", "events table contains NaN, infinite, or negative event times.")
             if not rec.empty and "recording_id" in rec.columns:
                 unknown = sorted(set(ev["recording_id"]) - set(rec["recording_id"]))
                 if unknown:
                     add_issue("error", "UNKNOWN_EVENT_RECORDING", f"events references unknown recording_id(s): {unknown}")
                 if "duration_s" in rec.columns:
+                    rec_dur_arr = pd.to_numeric(rec["duration_s"], errors="coerce").to_numpy(dtype=float, na_value=np.nan)
                     dur_map_ev = {
-                        str(r.recording_id).strip(): float(d)
-                        for r in rec.itertuples(index=False)
-                        for d in [pd.to_numeric(getattr(r, "duration_s", np.nan), errors="coerce")]
-                        if np.isfinite(d) and float(d) > 0.0
+                        str(rid_d).strip(): float(d_v)
+                        for rid_d, d_v in zip(rec["recording_id"], rec_dur_arr)
+                        if np.isfinite(d_v) and float(d_v) > 0.0
                     }
                     oob_ev = [
-                        f"{str(er.recording_id).strip()}@{float(er.event_time_s):.4f}s>{dur_map_ev[str(er.recording_id).strip()]:.4f}s"
-                        for er in ev.itertuples(index=False)
-                        if str(er.recording_id).strip() in dur_map_ev
-                        and np.isfinite(float(er.event_time_s))
-                        and float(er.event_time_s) > dur_map_ev[str(er.recording_id).strip()] + 1e-3
+                        f"{str(rid_e).strip()}@{float(t_e):.4f}s>{dur_map_ev[str(rid_e).strip()]:.4f}s"
+                        for rid_e, t_e in zip(ev["recording_id"], ev_t_arr)
+                        if str(rid_e).strip() in dur_map_ev
+                        and np.isfinite(t_e)
+                        and float(t_e) > dur_map_ev[str(rid_e).strip()] + 1e-3
                     ]
                     if oob_ev:
                         add_issue(
@@ -509,7 +567,7 @@ def validate_analysis_contracts(
                 ev = ev.sort_values(["recording_id", "event_name", "event_time_s"]).reset_index(drop=True)
                 ev["event_id"] = [f"ev_{i + 1:04d}" for i in range(len(ev))]
             else:
-                ev["event_id"] = ev["event_id"].fillna("").astype(str).str.strip()
+                ev["event_id"] = _clean_str_series(ev["event_id"])
                 if ev["event_id"].eq("").any():
                     add_issue("error", "BLANK_EVENT_ID", "events table contains blank event_id value(s).")
                 dup_ev_mask = ev.duplicated(["recording_id", "event_id"], keep=False) & ev["event_id"].ne("")
@@ -533,13 +591,18 @@ def validate_analysis_contracts(
         if not {"recording_id", "phase"} <= set(ep.columns) or s_col is None or e_col is None:
             add_issue("error", "INVALID_EPOCHS_SCHEMA", "epochs table requires recording_id, phase, start_s, stop_s.")
         else:
-            ep["recording_id"] = ep["recording_id"].fillna("").astype(str).str.strip()
+            ep["recording_id"] = _clean_str_series(ep["recording_id"])
+            ep_phase = _clean_str_series(ep["phase"])
+            if ep_phase.eq("").any() or ep_phase.str.upper().str.startswith("UNCONFIRMED").any():
+                add_issue("error", "UNCONFIRMED_EPOCH_PHASE", "epochs table contains blank or UNCONFIRMED phase values.")
             if not rec.empty and "recording_id" in rec.columns:
                 unknown_ep = sorted(set(ep["recording_id"]) - set(rec["recording_id"]))
                 if unknown_ep:
                     add_issue("error", "UNKNOWN_EPOCH_RECORDING", f"epochs references unknown recording_id(s): {unknown_ep}")
             if "epoch_id" in ep.columns:
-                ep_ids = ep["epoch_id"].fillna("").astype(str).str.strip()
+                ep_ids = _clean_str_series(ep["epoch_id"])
+                if ep_ids.eq("").any():
+                    add_issue("error", "BLANK_EPOCH_ID", "epochs table contains blank epoch_id value(s).")
                 dup_ep_m = ep.assign(_eid=ep_ids).duplicated(["recording_id", "_eid"], keep=False) & ep_ids.ne("")
                 if dup_ep_m.any():
                     dup_ep_desc = sorted(
@@ -553,20 +616,25 @@ def validate_analysis_contracts(
                         "DUPLICATE_EPOCH_ID",
                         f"epochs table contains duplicate epoch_id(s) within the same recording: {dup_ep_desc[:5]}.",
                     )
-            starts = pd.to_numeric(ep[s_col], errors="coerce")
-            stops = pd.to_numeric(ep[e_col], errors="coerce")
-            if starts.isna().any() or stops.isna().any() or (starts < 0).any() or (stops <= starts).any():
-                add_issue("error", "INVALID_EPOCH_BOUNDS", "epochs table has invalid or non-increasing [start_s, stop_s) bounds.")
+            starts_arr = pd.to_numeric(ep[s_col], errors="coerce").to_numpy(dtype=float, na_value=np.nan)
+            stops_arr = pd.to_numeric(ep[e_col], errors="coerce").to_numpy(dtype=float, na_value=np.nan)
+            if (
+                (~np.isfinite(starts_arr)).any()
+                or (~np.isfinite(stops_arr)).any()
+                or (starts_arr < 0).any()
+                or (stops_arr <= starts_arr).any()
+            ):
+                add_issue("error", "INVALID_EPOCH_BOUNDS", "epochs table has invalid, non-finite, or non-increasing [start_s, stop_s) bounds.")
             if not rec.empty and {"recording_id", "duration_s"} <= set(rec.columns):
+                rec_dur_ep_arr = pd.to_numeric(rec["duration_s"], errors="coerce").to_numpy(dtype=float, na_value=np.nan)
                 dur_map_ep = {
-                    str(r.recording_id).strip(): float(d)
-                    for r in rec.itertuples(index=False)
-                    for d in [pd.to_numeric(getattr(r, "duration_s", np.nan), errors="coerce")]
-                    if np.isfinite(d) and float(d) > 0.0
+                    str(rid_d).strip(): float(d_v)
+                    for rid_d, d_v in zip(rec["recording_id"], rec_dur_ep_arr)
+                    if np.isfinite(d_v) and float(d_v) > 0.0
                 }
                 oob_ep = [
                     f"{rid_e}:[{float(s_e):.4f},{float(e_e):.4f})>{dur_map_ep[rid_e]:.4f}s"
-                    for rid_e, s_e, e_e in zip(ep["recording_id"], starts, stops)
+                    for rid_e, s_e, e_e in zip(ep["recording_id"], starts_arr, stops_arr)
                     if rid_e in dur_map_ep
                     and np.isfinite(s_e)
                     and np.isfinite(e_e)
@@ -578,6 +646,50 @@ def validate_analysis_contracts(
                         "OUT_OF_BOUNDS_EPOCH_WINDOW",
                         f"epochs contains window(s) extending past recording end: {oob_ep[:5]}",
                     )
+
+    # Optional Regions contract
+    if regions is not None and not regions.empty:
+        reg_df = regions.copy()
+        if not {"channel_id", "region"} <= set(reg_df.columns):
+            add_issue("error", "INVALID_REGIONS_SCHEMA", "regions table requires channel_id and region columns.")
+        else:
+            reg_df["channel_id"] = _clean_str_series(reg_df["channel_id"])
+            reg_df["region"] = _clean_str_series(reg_df["region"])
+            if reg_df["channel_id"].eq("").any() or reg_df["region"].eq("").any() or reg_df["region"].str.upper().str.startswith("UNCONFIRMED").any():
+                add_issue("error", "UNCONFIRMED_REGION_MAPPING", "regions table contains blank channel_id or blank/UNCONFIRMED region values.")
+            r_rid = _clean_str_series(reg_df["recording_id"]) if "recording_id" in reg_df.columns else pd.Series("", index=reg_df.index)
+            r_sid = _clean_str_series(reg_df["stream_id"]).str.upper() if "stream_id" in reg_df.columns else pd.Series("", index=reg_df.index)
+            if not rec.empty and "recording_id" in rec.columns:
+                unk_reg_rids = sorted({x for x in r_rid.tolist() if x} - set(rec["recording_id"]))
+                if unk_reg_rids:
+                    add_issue("error", "UNKNOWN_REGION_RECORDING", f"regions references unknown recording_id(s): {unk_reg_rids[:5]}")
+            dup_reg = reg_df.assign(_r=r_rid, _s=r_sid).duplicated(["_r", "_s", "channel_id"], keep=False) & reg_df["channel_id"].ne("")
+            if dup_reg.any():
+                add_issue(
+                    "error",
+                    "DUPLICATE_REGION_MAPPING",
+                    "regions table contains duplicate (recording_id, stream_id, channel_id) rows.",
+                )
+
+    # Optional Geometry contract
+    if geometry is not None and not geometry.empty:
+        geom_df = geometry.copy()
+        if not {"channel_id", "x_um", "y_um"} <= set(geom_df.columns):
+            add_issue("error", "INVALID_GEOMETRY_SCHEMA", "geometry table requires channel_id, x_um, and y_um columns.")
+        else:
+            geom_df["channel_id"] = _clean_str_series(geom_df["channel_id"])
+            gx_arr = pd.to_numeric(geom_df["x_um"], errors="coerce").to_numpy(dtype=float, na_value=np.nan)
+            gy_arr = pd.to_numeric(geom_df["y_um"], errors="coerce").to_numpy(dtype=float, na_value=np.nan)
+            if geom_df["channel_id"].eq("").any() or not (np.isfinite(gx_arr).all() and np.isfinite(gy_arr).all()):
+                add_issue("error", "INVALID_GEOMETRY_COORDS", "geometry table contains blank channel_id or non-finite x_um/y_um coordinates.")
+            g_rid = _clean_str_series(geom_df["recording_id"]) if "recording_id" in geom_df.columns else pd.Series("", index=geom_df.index)
+            if not rec.empty and "recording_id" in rec.columns:
+                unk_geom_rids = sorted({x for x in g_rid.tolist() if x} - set(rec["recording_id"].astype(str).str.strip()))
+                if unk_geom_rids:
+                    add_issue("error", "UNKNOWN_GEOMETRY_RECORDING", f"geometry references unknown recording_id(s): {unk_geom_rids[:5]}")
+            dup_geom = geom_df.assign(_r=g_rid).duplicated(["_r", "channel_id"], keep=False) & geom_df["channel_id"].ne("")
+            if dup_geom.any():
+                add_issue("error", "DUPLICATE_GEOMETRY_CHANNEL", "geometry table contains duplicate channel_id coordinates.")
 
     issues_df = pd.DataFrame(issues, columns=["severity", "code", "message"])
     n_errors = int((issues_df["severity"] == "error").sum()) if not issues_df.empty else 0

@@ -62,7 +62,7 @@ class CustomAnalysisWriter:
 
     def _track(self, path: Path) -> Path:
         stage = self._require_stage()
-        rel = str(path.resolve().relative_to(stage.resolve()))
+        rel = path.resolve().relative_to(stage.resolve()).as_posix()
         if rel not in self._produced_rels:
             self._produced_rels.append(rel)
         return path
@@ -70,7 +70,17 @@ class CustomAnalysisWriter:
     def write_table(self, stem: str, df: pd.DataFrame) -> tuple[Path, Path]:
         """Write Parquet + CSV twin for `df` inside the staged output directory."""
         stage = self._require_stage()
-        pq_p, csv_p = write_table_pair(stage, stem, df)
+        clean_stem = str(stem or "").strip()
+        stem_p = Path(clean_stem)
+        if not clean_stem or stem_p.is_absolute() or ".." in stem_p.parts or clean_stem in {".", ".."}:
+            raise ValueError(f"Invalid table stem escaping output directory: {stem!r}")
+        stage_res = stage.resolve()
+        for ext in (".parquet", ".csv"):
+            cand = (stage / f"{clean_stem}{ext}").resolve()
+            if not cand.is_relative_to(stage_res):
+                raise ValueError(f"Table stem escapes output directory: {stem!r}")
+            cand.parent.mkdir(parents=True, exist_ok=True)
+        pq_p, csv_p = write_table_pair(stage, clean_stem, df)
         self._track(pq_p)
         self._track(csv_p)
         return pq_p, csv_p
@@ -152,7 +162,7 @@ class CustomAnalysisWriter:
             raise ValueError(f"Registered file must exist inside stage_dir: {staged_path!r}")
         self._track(p)
         if is_figure:
-            rel = str(p.relative_to(stage.resolve()))
+            rel = p.relative_to(stage.resolve()).as_posix()
             final_fig = str((self.output_dir / rel).resolve())
             if final_fig not in self._figures:
                 self._figures.append(final_fig)
@@ -162,8 +172,11 @@ class CustomAnalysisWriter:
         self.extra[str(key)] = value
 
     def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> bool:
-        try:
-            if exc_type is None:
+        import sys as _sys
+
+        assert self._tx is not None
+        if exc_type is None:
+            try:
                 stage = self._require_stage()
                 produced_sorted = sorted(dict.fromkeys(self._produced_rels))
                 fingerprints = {
@@ -187,6 +200,7 @@ class CustomAnalysisWriter:
                     extra=manifest_extra,
                     pinned_input_fingerprints=self.bundle.pinned_input_fingerprints,
                 )
-        finally:
-            assert self._tx is not None
-            return bool(self._tx.__exit__(exc_type, exc, tb))
+            except BaseException:
+                self._tx.__exit__(*_sys.exc_info())
+                raise
+        return bool(self._tx.__exit__(exc_type, exc, tb))

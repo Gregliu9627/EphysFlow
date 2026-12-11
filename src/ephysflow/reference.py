@@ -14,6 +14,7 @@ Preserves every scientific invariant of EphysFlow:
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+import math
 from typing import Any
 
 import numpy as np
@@ -26,6 +27,22 @@ try:
 except ImportError:  # pragma: no cover - allows lightweight downstream-only imports
     BasePreprocessor = object  # type: ignore[misc,assignment]
     BasePreprocessorSegment = object  # type: ignore[misc,assignment]
+
+
+def _normalize_region_map(region_by_channel: Mapping[str, Any] | None) -> dict[str, str]:
+    """Normalize channel->region mapping, ignoring None/NaN/pd.NA/blank while preserving valid codes like 'NA'."""
+    if not region_by_channel:
+        return {}
+    out: dict[str, str] = {}
+    for k, v in region_by_channel.items():
+        if v is None or type(v).__name__ in {"NAType", "NaTType"}:
+            continue
+        if isinstance(v, (float, np.floating)) and not math.isfinite(float(v)):
+            continue
+        s = str(v).strip()
+        if s:
+            out[str(k)] = s
+    return out
 
 
 def _selected_indices(channel_indices: Any, n_channels: int) -> np.ndarray:
@@ -105,27 +122,70 @@ class ExactLocalReferenceRecording(BasePreprocessor):
 
 
 def _leave_one_out_group_median(arr_g: np.ndarray) -> np.ndarray:
-    """Bit-exact O(T * M) linear-time leave-one-out median across all M columns via `np.partition`."""
+    """Bit-exact O(T * M) linear-time leave-one-out median across all M columns via `np.partition`.
+
+    Handles non-finite entries safely via exact per-row leave-one-out `nanmedian` fallback so
+    `NaN` samples are never treated as `+inf` or replaced with `0.0`.
+    """
     t_len, m = arr_g.shape
     if m < 2 or t_len == 0:
         return np.zeros_like(arr_g, dtype=np.float32)
-    rem = m - 1
-    if rem % 2 == 1:
-        k = rem // 2
-        part = np.partition(arr_g, (k, k + 1), axis=1)
-        v_lo = part[:, k : k + 1]
-        v_hi = part[:, k + 1 : k + 2]
-        return np.where(arr_g <= v_lo, v_hi, v_lo).astype(np.float32, copy=False)
-    k1 = rem // 2 - 1
-    k2 = rem // 2
-    part = np.partition(arr_g, (k1, k2, k2 + 1), axis=1)
-    v0 = part[:, k1 : k1 + 1]
-    v1 = part[:, k2 : k2 + 1]
-    v2 = part[:, k2 + 1 : k2 + 2]
-    m_lt = 0.5 * (v1 + v2)
-    m_gt = 0.5 * (v0 + v1)
-    m_eq = 0.5 * (v0 + v2)
-    return np.where(arr_g < v1, m_lt, np.where(arr_g > v1, m_gt, m_eq)).astype(np.float32, copy=False)
+
+    def _finite_loo_med(sub: np.ndarray) -> np.ndarray:
+        rem = m - 1
+        if rem % 2 == 1:
+            k = rem // 2
+            part = np.partition(sub, (k, k + 1), axis=1)
+            v_lo = part[:, k : k + 1]
+            v_hi = part[:, k + 1 : k + 2]
+            return np.where(sub <= v_lo, v_hi, v_lo).astype(np.float32, copy=False)
+        k1 = rem // 2 - 1
+        k2 = rem // 2
+        part = np.partition(sub, (k1, k2, k2 + 1), axis=1)
+        v0 = part[:, k1 : k1 + 1]
+        v1 = part[:, k2 : k2 + 1]
+        v2 = part[:, k2 + 1 : k2 + 2]
+        m_lt = 0.5 * (v1 + v2)
+        m_gt = 0.5 * (v0 + v1)
+        m_eq = 0.5 * (v0 + v2)
+        return np.where(sub < v1, m_lt, np.where(sub > v1, m_gt, m_eq)).astype(np.float32, copy=False)
+
+    fin_mask = np.isfinite(arr_g)
+    if bool(fin_mask.all()):
+        return _finite_loo_med(arr_g)
+
+    out = np.empty((t_len, m), dtype=np.float32)
+    row_all_fin = np.all(fin_mask, axis=1)
+    if bool(row_all_fin.any()):
+        out[row_all_fin] = _finite_loo_med(arr_g[row_all_fin])
+    bad_rows = np.flatnonzero(~row_all_fin)
+    for ri in bad_rows.tolist():
+        row_v = arr_g[ri]
+        row_f = fin_mask[ri]
+        for ci in range(m):
+            nb_f = row_f.copy()
+            nb_f[ci] = False
+            if bool(nb_f.any()):
+                out[ri, ci] = np.float32(np.median(row_v[nb_f]))
+            else:
+                out[ri, ci] = np.float32(0.0)
+    return out
+
+
+def _leave_one_out_group_mean(arr_g: np.ndarray) -> np.ndarray:
+    """NaN-safe leave-one-out group mean accumulated in float64."""
+    t_len, m = arr_g.shape
+    if m < 2 or t_len == 0:
+        return np.zeros_like(arr_g, dtype=np.float32)
+    if bool(np.isfinite(arr_g).all()):
+        g_sum = np.sum(arr_g, axis=1, dtype=np.float64)[:, None]
+        return ((g_sum - arr_g.astype(np.float64, copy=False)) / float(m - 1)).astype(np.float32)
+    fin = np.isfinite(arr_g)
+    safe = np.where(fin, arr_g.astype(np.float64, copy=False), 0.0)
+    tot = np.sum(safe, axis=1, keepdims=True)
+    cnt = np.sum(fin, axis=1, keepdims=True)
+    rem_cnt = cnt - fin.astype(np.int64)
+    return np.where(rem_cnt > 0, (tot - safe) / np.maximum(rem_cnt, 1), 0.0).astype(np.float32)
 
 
 class ExactLocalReferenceSegment(BasePreprocessorSegment):
@@ -190,10 +250,8 @@ class ExactLocalReferenceSegment(BasePreprocessorSegment):
                     arr_g = arr_g * self.gains_uV[None, :]
                 if self.offsets_uV is not None:
                     arr_g = arr_g + self.offsets_uV[None, :]
-                m = self.n_channels
                 if self.operator == "average":
-                    g_sum = np.sum(arr_g, axis=1, dtype=np.float64)[:, None]
-                    ref_g = ((g_sum - arr_g.astype(np.float64, copy=False)) / float(m - 1)).astype(np.float32)
+                    ref_g = _leave_one_out_group_mean(arr_g)
                 else:
                     ref_g = _leave_one_out_group_median(arr_g)
                 return (arr_g - ref_g).astype(self.dtype, copy=False)
@@ -229,10 +287,8 @@ class ExactLocalReferenceSegment(BasePreprocessorSegment):
             seen_groups.add(grp)
             g_dep_cols = np.asarray([dep_col[m] for m in grp], dtype=np.int64)
             arr_g = parent[:, g_dep_cols]
-            m = len(grp)
             if self.operator == "average":
-                g_sum = np.sum(arr_g, axis=1, dtype=np.float64)[:, None]
-                ref_g = ((g_sum - arr_g.astype(np.float64, copy=False)) / float(m - 1)).astype(np.float32)
+                ref_g = _leave_one_out_group_mean(arr_g)
             else:
                 ref_g = _leave_one_out_group_median(arr_g)
             diff_g = arr_g - ref_g
@@ -263,11 +319,24 @@ class ExactLocalReferenceSegment(BasePreprocessorSegment):
                         idx_mat = np.asarray([[dep_col[int(v)] for v in self.neighbor_indices[t]] for t in bt], dtype=np.int64)
                         tgt_cols = np.asarray([dep_col[t] for t in bt], dtype=np.int64)
                         nb_vals = parent[:, idx_mat]  # (T, B, deg)
-                        ref_b = (
-                            np.mean(nb_vals, axis=2, dtype=np.float64).astype(np.float32)
-                            if self.operator == "average"
-                            else np.median(nb_vals, axis=2).astype(np.float32)
-                        )
+                        if bool(np.isfinite(nb_vals).all()):
+                            ref_b = (
+                                np.mean(nb_vals, axis=2, dtype=np.float64).astype(np.float32)
+                                if self.operator == "average"
+                                else np.median(nb_vals, axis=2).astype(np.float32)
+                            )
+                        else:
+                            fin_nb = np.isfinite(nb_vals)
+                            has_any = np.any(fin_nb, axis=2)
+                            if self.operator == "average":
+                                safe_nb = np.where(fin_nb, nb_vals.astype(np.float64, copy=False), 0.0)
+                                cnt_nb = np.maximum(np.sum(fin_nb, axis=2), 1)
+                                ref_b = np.where(has_any, np.sum(safe_nb, axis=2) / cnt_nb, 0.0).astype(np.float32)
+                            else:
+                                safe_nan = np.where(fin_nb, nb_vals, np.nan)
+                                ref_b = np.zeros((nb_vals.shape[0], nb_vals.shape[1]), dtype=np.float32)
+                                if bool(has_any.any()):
+                                    ref_b[has_any] = np.nanmedian(safe_nan[has_any], axis=1).astype(np.float32)
                         diff_b = parent[:, tgt_cols] - ref_b
                         for bi, tgt in enumerate(bt):
                             for oc in req_to_outcols[tgt]:
@@ -283,22 +352,44 @@ def build_annulus_neighbors(
     inner_radius_um: float,
     outer_radius_um: float,
     insufficient_neighbor_policy: str = "error",
+    region_by_channel: Mapping[str, str] | None = None,
+    allow_cross_region_reference: bool = False,
 ) -> dict[str, list[str]]:
-    """Compute exact `(inner_radius_um, outer_radius_um]` neighbor lists with zero radius expansion."""
-    if outer_radius_um <= inner_radius_um or inner_radius_um < 0:
+    """Compute exact `(inner_radius_um, outer_radius_um]` neighbor lists with zero radius expansion.
+
+    When `region_by_channel` is supplied and `allow_cross_region_reference=False`, candidate annulus
+    neighbors are strictly restricted to contacts within the same mapped anatomical region.
+    """
+    if (
+        not (math.isfinite(float(inner_radius_um)) and math.isfinite(float(outer_radius_um)))
+        or float(outer_radius_um) <= float(inner_radius_um)
+        or float(inner_radius_um) < 0.0
+    ):
         raise ValueError(f"Invalid annulus ({inner_radius_um}, {outer_radius_um}] um")
     ids = [str(c) for c in channel_ids]
     missing = [c for c in ids if c not in geometry_xy]
     if missing:
         raise ValueError(f"Local-geometry reference missing physical coordinates for {missing[:8]}")
     coords = np.asarray([geometry_xy[c] for c in ids], dtype=float)
+    if coords.ndim != 2 or coords.shape[1] < 2 or not np.isfinite(coords).all():
+        raise ValueError("Local-geometry reference contains non-finite (NaN/Inf) coordinates")
+    reg_norm = _normalize_region_map(region_by_channel)
+    has_region_map = bool(reg_norm)
     neighbors: dict[str, list[str]] = {}
     for i, cid in enumerate(ids):
         dists = np.hypot(coords[:, 0] - coords[i, 0], coords[:, 1] - coords[i, 1])
+        reg_i = reg_norm.get(cid, "")
         nbs = [
             ids[j]
             for j in range(len(ids))
-            if j != i and (dists[j] > inner_radius_um) and (dists[j] <= outer_radius_um)
+            if j != i
+            and (dists[j] > float(inner_radius_um))
+            and (dists[j] <= float(outer_radius_um))
+            and (
+                allow_cross_region_reference
+                or not has_region_map
+                or reg_norm.get(ids[j], "") == reg_i
+            )
         ]
         if not nbs and insufficient_neighbor_policy != "keep_as_recorded":
             raise ValueError(
@@ -318,10 +409,14 @@ def audit_cross_region_reference(
     """Fail closed if a reference group spans >1 mapped brain region without explicit override."""
     if not region_by_channel:
         return {"status": "no_region_map", "cross_region_groups": [], "override_used": False}
+    reg_norm = _normalize_region_map(region_by_channel)
+    if not reg_norm:
+        return {"status": "no_region_map", "cross_region_groups": [], "override_used": False}
     cross_groups: list[str] = []
     for gid, members in reference_groups.items():
-        regs = {str(region_by_channel[c]) for c in members if c in region_by_channel and str(region_by_channel[c]).strip()}
-        if len(regs) > 1:
+        regs = {reg_norm.get(str(c), "<unmapped>") for c in members}
+        mapped_regs = regs - {"<unmapped>"}
+        if len(mapped_regs) > 1 or (len(mapped_regs) >= 1 and "<unmapped>" in regs):
             cross_groups.append(f"{gid}({','.join(sorted(regs))})")
     if cross_groups and not allow_cross_region_reference:
         raise ValueError(
@@ -344,6 +439,8 @@ def apply_explicit_reference(
     geometry_xy: Mapping[str, tuple[float, float]] | None = None,
     local_radius_um: tuple[float, float] = (30.0, 100.0),
     insufficient_neighbor_policy: str = "error",
+    region_by_channel: Mapping[str, str] | None = None,
+    allow_cross_region_reference: bool = False,
 ) -> tuple[Any, dict[str, list[str]]]:
     """Apply explicit CAR (`average`) or CMR (`median`) lazily and return `(recording, neighbors_map)`."""
     m = str(method or "none").strip().lower()
@@ -352,9 +449,14 @@ def apply_explicit_reference(
         return recording, {c: [] for c in ids}
     if m not in {"car", "cmr"}:
         raise ValueError(f"Reference method must be 'none', 'car', or 'cmr'; got {method!r}")
+    scope_norm = str(scope or "").strip().lower()
+    if scope_norm not in {"sorting_group", "region", "hardware_group", "local_geometry"}:
+        raise ValueError(
+            f"Reference scope must be one of ['hardware_group', 'local_geometry', 'region', 'sorting_group']; got {scope!r}"
+        )
     operator = "average" if m == "car" else "median"
 
-    if scope == "local_geometry":
+    if scope_norm == "local_geometry":
         if geometry_xy is None:
             raise ValueError("local_geometry referencing requires physical geometry_xy")
         neighbors = build_annulus_neighbors(
@@ -363,15 +465,54 @@ def apply_explicit_reference(
             inner_radius_um=float(local_radius_um[0]),
             outer_radius_um=float(local_radius_um[1]),
             insufficient_neighbor_policy=insufficient_neighbor_policy,
+            region_by_channel=region_by_channel,
+            allow_cross_region_reference=allow_cross_region_reference,
         )
     else:
-        groups = reference_groups or {"all": ids}
+        if reference_groups is not None:
+            groups: dict[str, Sequence[str]] = dict(reference_groups)
+            if not groups:
+                raise ValueError("Explicit reference_groups cannot be empty.")
+        elif scope_norm == "region":
+            reg_norm = _normalize_region_map(region_by_channel)
+            if not reg_norm:
+                raise ValueError("scope='region' referencing requires a non-empty region_by_channel mapping.")
+            unmapped_ids = [c for c in ids if c not in reg_norm]
+            if unmapped_ids:
+                raise ValueError(
+                    f"scope='region' referencing refused: channel(s) {unmapped_ids[:8]} have no mapped region."
+                )
+            by_reg: dict[str, list[str]] = {}
+            for c in ids:
+                by_reg.setdefault(reg_norm[c], []).append(c)
+            groups = by_reg
+        elif scope_norm == "hardware_group":
+            raise ValueError("scope='hardware_group' referencing requires explicit reference_groups.")
+        else:
+            groups = {"all": ids}
+        id_set = set(ids)
+        filtered_groups: dict[str, list[str]] = {
+            gid: list(dict.fromkeys(str(c) for c in members if str(c) in id_set))
+            for gid, members in groups.items()
+        }
+        if region_by_channel:
+            audit_cross_region_reference(
+                {gid: mems for gid, mems in filtered_groups.items() if mems},
+                region_by_channel,
+                allow_cross_region_reference=allow_cross_region_reference,
+            )
         neighbors = {}
-        for members in groups.values():
-            clean = [str(c) for c in members if str(c) in set(ids)]
+        seen_ch_group: dict[str, str] = {}
+        for gid, clean in filtered_groups.items():
             if len(clean) < 2:
-                raise ValueError(f"Reference group needs >=2 usable contacts; got {clean}")
+                raise ValueError(f"Reference group {gid!r} needs >=2 usable contacts; got {clean}")
             for c in clean:
+                if c in seen_ch_group:
+                    raise ValueError(
+                        f"Overlapping reference groups {seen_ch_group[c]!r} and {gid!r} share channel {c!r}; "
+                        "apply_explicit_reference requires disjoint groups per recording graph."
+                    )
+                seen_ch_group[c] = str(gid)
                 neighbors[c] = [other for other in clean if other != c]
         for c in ids:
             neighbors.setdefault(c, [])

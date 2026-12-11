@@ -54,7 +54,7 @@ from .intervals import (
 from .io import get_traces_in_uV, iter_recording_chunks
 from .paths import safe_slug
 from .provenance import canonical_json_sha256, input_fingerprint, write_run_manifest
-from .reference import apply_explicit_reference, audit_cross_region_reference
+from .reference import apply_explicit_reference, audit_cross_region_reference, build_annulus_neighbors
 
 
 class TaperedMaskRecording(BasePreprocessor):
@@ -73,6 +73,7 @@ class TaperedMaskRecording(BasePreprocessor):
         masked_intervals_s: Sequence[tuple[float, float]],
         taper_ms: float = 3.0,
         dtype: str | np.dtype = "float32",
+        dc_offset_uV: Sequence[float] | np.ndarray | None = None,
     ) -> None:
         sf = float(recording.get_sampling_frequency())
         n_frames = int(recording.get_num_frames(segment_index=0))
@@ -96,6 +97,11 @@ class TaperedMaskRecording(BasePreprocessor):
                 offsets_uV = np.asarray(o_raw, dtype=np.float32)
             self.set_channel_gains(np.ones(recording.get_num_channels(), dtype=np.float32))
             self.set_channel_offsets(np.zeros(recording.get_num_channels(), dtype=np.float32))
+        dc_arr: np.ndarray | None = None
+        if dc_offset_uV is not None:
+            dc_cand = np.asarray(dc_offset_uV, dtype=np.float32).reshape(-1)
+            if dc_cand.size == recording.get_num_channels():
+                dc_arr = np.where(np.isfinite(dc_cand), dc_cand, 0.0).astype(np.float32)
         for seg in recording._recording_segments:
             self.add_recording_segment(
                 TaperedMaskSegment(
@@ -106,6 +112,7 @@ class TaperedMaskRecording(BasePreprocessor):
                     n_channels=recording.get_num_channels(),
                     gains_uV=gains_uV,
                     offsets_uV=offsets_uV,
+                    dc_offset_uV=dc_arr,
                 )
             )
         self._kwargs = {
@@ -113,6 +120,7 @@ class TaperedMaskRecording(BasePreprocessor):
             "masked_intervals_s": [(float(s), float(e)) for s, e in merged],
             "taper_ms": float(taper_ms),
             "dtype": np.dtype(dtype).str,
+            "dc_offset_uV": dc_arr.tolist() if dc_arr is not None else None,
         }
 
 
@@ -127,6 +135,7 @@ class TaperedMaskSegment(BasePreprocessorSegment):
         n_channels: int = 0,
         gains_uV: np.ndarray | None = None,
         offsets_uV: np.ndarray | None = None,
+        dc_offset_uV: np.ndarray | None = None,
     ) -> None:
         super().__init__(parent_segment)
         self.masked_frame_spans = list(masked_frame_spans)
@@ -135,11 +144,12 @@ class TaperedMaskSegment(BasePreprocessorSegment):
         self.n_channels = int(n_channels)
         self.gains_uV = gains_uV
         self.offsets_uV = offsets_uV
+        self.dc_offset_uV = dc_offset_uV
 
     def get_traces(self, start_frame: int, end_frame: int, channel_indices: Any) -> np.ndarray:
         raw = self.parent_recording_segment.get_traces(start_frame, end_frame, channel_indices)
         out = np.array(raw, dtype=np.float32, copy=True)
-        if self.gains_uV is not None or self.offsets_uV is not None:
+        if self.gains_uV is not None or self.offsets_uV is not None or self.dc_offset_uV is not None:
             ch_idx = (
                 np.arange(self.n_channels, dtype=np.int64)
                 if channel_indices is None
@@ -149,6 +159,8 @@ class TaperedMaskSegment(BasePreprocessorSegment):
                 out *= self.gains_uV[ch_idx][None, :]
             if self.offsets_uV is not None:
                 out += self.offsets_uV[ch_idx][None, :]
+            if self.dc_offset_uV is not None:
+                out -= self.dc_offset_uV[ch_idx][None, :]
         # Replace non-finite values with 0 before tapering
         if not np.isfinite(out).all():
             out = np.where(np.isfinite(out), out, 0.0)
@@ -269,13 +281,15 @@ def _compute_amplitude_cutoff(amps: np.ndarray) -> float:
 def _compute_isolation_metrics_by_unit(
     unit_waveforms: Mapping[str, np.ndarray],
     background_waveforms: np.ndarray | None,
+    *,
+    unit_total_spikes: Mapping[str, int] | None = None,
+    background_total_windows: int | None = None,
 ) -> dict[str, tuple[float, float]]:
     """Compute Schmitzer-Torbert et al. (2005) Isolation Distance and L-ratio in waveform PCA space.
 
-    Uses all other units in the sorting job as the competing population when sufficient
-    competing spikes exist, augmenting with clean background snippets from the same
-    channel(s) when fewer than `n_cluster` competing unit spikes exist (including single-unit
-    `per_channel` sorting jobs).
+    Uses inverse-subsampling weights (`N_total / n_sampled`) so capping extracted snippets at 1,500
+    spikes never distorts `l_ratio` or `isolation_distance` on fast-firing neurons, and projects onto
+    the active covariance eigenspace (preventing `pinv(cov + reg * I)` null-space distance explosion).
     """
     from scipy import stats
 
@@ -300,62 +314,112 @@ def _compute_isolation_metrics_by_unit(
     _, _, vt = np.linalg.svd(centered, full_matrices=False)
     proj = centered @ vt[:n_pcs].T
 
-    # Slice projected features back per unit + background
+    # Slice projected features back per unit + background, recording exact inverse-subsampling weights
     feats_by_uid: dict[str, np.ndarray] = {}
+    weight_by_uid: dict[str, float] = {}
+    total_by_uid: dict[str, int] = {}
     cursor = 0
     for uid in valid_uids:
         n_u = int(unit_waveforms[uid].shape[0])
         feats_by_uid[uid] = proj[cursor : cursor + n_u]
+        n_true_u = max(n_u, int((unit_total_spikes or {}).get(uid, n_u)))
+        total_by_uid[uid] = n_true_u
+        weight_by_uid[uid] = float(n_true_u) / float(n_u)
         cursor += n_u
     bg_feats = proj[cursor:] if has_bg else np.empty((0, n_pcs), dtype=np.float64)
 
     for uid in valid_uids:
         fu = feats_by_uid[uid]
         n_c = int(fu.shape[0])
+        n_true = total_by_uid[uid]
         other_unit_parts = [feats_by_uid[o] for o in valid_uids if o != uid]
+        other_weight_parts = [
+            np.full(feats_by_uid[o].shape[0], weight_by_uid[o], dtype=np.float64)
+            for o in valid_uids
+            if o != uid
+        ]
         other_units = np.vstack(other_unit_parts) if other_unit_parts else np.empty((0, n_pcs), dtype=np.float64)
-        if other_units.shape[0] >= n_c:
-            comp = other_units
-        elif bg_feats.shape[0] > 0:
+        other_weights = np.concatenate(other_weight_parts) if other_weight_parts else np.empty(0, dtype=np.float64)
+        w_other_sum = float(np.sum(other_weights))
+
+        if bg_feats.shape[0] > 0:
+            n_bg = float(bg_feats.shape[0])
+            raw_bg_ratio = (
+                max(1.0, float(background_total_windows) / n_bg)
+                if (background_total_windows is not None and int(background_total_windows) > int(bg_feats.shape[0]))
+                else 1.0
+            )
+            # Decouple background competitor scaling from `w_other_sum` (preventing non-monotonic
+            # isolation_distance jumps when unrelated distant units are present) and scale L-ratio
+            # background mass proportionally to `n_true` (eliminating O(1/T) duration decay).
+            bg_iso_scale = min(raw_bg_ratio, 2.0 * float(n_true) / n_bg)
+            bg_l_scale = min(raw_bg_ratio, float(n_true) / n_bg)
+            bg_w = np.full(bg_feats.shape[0], bg_l_scale, dtype=np.float64)
+            bg_iso_w = np.full(bg_feats.shape[0], bg_iso_scale, dtype=np.float64)
             comp = np.vstack([other_units, bg_feats]) if other_units.shape[0] > 0 else bg_feats
+            comp_w = np.concatenate([other_weights, bg_w]) if other_units.shape[0] > 0 else bg_w
+            comp_iso_w = np.concatenate([other_weights, bg_iso_w]) if other_units.shape[0] > 0 else bg_iso_w
         else:
             comp = other_units
+            comp_w = other_weights
+            comp_iso_w = other_weights
         if comp.shape[0] < 1:
             continue
 
-        d = min(n_pcs, max(1, n_c - 1))
+        max_d = max(1, (n_c - 2) // 2) if n_c < 30 else max(1, n_c - 1)
+        d = min(n_pcs, max_d)
         fu_d = fu[:, :d]
         comp_d = comp[:, :d]
         mu = np.mean(fu_d, axis=0)
         if d == 1:
             var = float(np.var(fu_d[:, 0], ddof=1)) if n_c >= 2 else 0.0
-            reg = max(1e-6, 1e-4 * var)
-            cov = np.array([[var + reg]], dtype=np.float64)
+            if not np.isfinite(var) or var <= 1e-12:
+                continue
+            diff = comp_d[:, 0] - mu[0]
+            d2 = (diff ** 2) / (var + 1e-4 * var)
+            df_eff = 1
         else:
             cov = np.cov(fu_d, rowvar=False)
-            tr = float(np.trace(cov))
-            reg = max(1e-6, 1e-4 * (tr / d) if np.isfinite(tr) and tr > 0.0 else 1e-6)
-            cov = cov + reg * np.eye(d, dtype=np.float64)
-        try:
-            inv_cov = np.linalg.pinv(cov)
-        except np.linalg.LinAlgError:
-            continue
-        diff = comp_d - mu[None, :]
-        d2 = np.sum((diff @ inv_cov) * diff, axis=1)
+            cov = 0.5 * (cov + cov.T)
+            try:
+                eigvals, eigvecs = np.linalg.eigh(cov)
+            except np.linalg.LinAlgError:
+                continue
+            max_eig = float(np.max(eigvals)) if eigvals.size else 0.0
+            if not np.isfinite(max_eig) or max_eig <= 1e-12:
+                continue
+            tol_eig = max(1e-8, 1e-5 * max_eig)
+            act = eigvals > tol_eig
+            if not bool(np.any(act)):
+                continue
+            df_eff = int(np.count_nonzero(act))
+            act_eigs = eigvals[act]
+            safe_eigs = act_eigs + 1e-4 * float(np.mean(act_eigs))
+            proj_diff = (comp_d - mu[None, :]) @ eigvecs[:, act]
+            d2 = np.sum((proj_diff ** 2) / safe_eigs[None, :], axis=1)
         d2 = np.maximum(d2, 0.0)
-        d2 = d2[np.isfinite(d2)]
+        fin_d2 = np.isfinite(d2) & np.isfinite(comp_w) & (comp_w > 0.0) & np.isfinite(comp_iso_w) & (comp_iso_w > 0.0)
+        d2 = d2[fin_d2]
+        comp_w_fin = comp_w[fin_d2]
+        comp_iso_w_fin = comp_iso_w[fin_d2]
         if d2.size == 0:
             continue
 
-        # By definition (Schmitzer-Torbert et al. 2005), Isolation Distance is the n_c-th smallest
-        # squared Mahalanobis distance among non-cluster events; it is UNDEFINED (NaN) when fewer
-        # than n_c competing/background events exist (NEVER substitute np.max(d2)!).
-        if d2.size >= n_c:
-            iso_dist = float(np.partition(d2, n_c - 1)[n_c - 1])
+        # Weighted Schmitzer-Torbert et al. (2005) Isolation Distance & L-ratio
+        tot_comp_w = float(np.sum(comp_iso_w_fin))
+        if tot_comp_w >= float(n_true):
+            if bool(np.allclose(comp_iso_w_fin, 1.0, atol=1e-9)) and d2.size >= n_true:
+                iso_dist = float(np.partition(d2, n_true - 1)[n_true - 1])
+            else:
+                ord_d = np.argsort(d2)
+                cum_w = np.cumsum(comp_iso_w_fin[ord_d])
+                hit = int(np.searchsorted(cum_w, float(n_true), side="left"))
+                hit = min(hit, int(d2.size - 1))
+                iso_dist = float(d2[ord_d[hit]])
         else:
             iso_dist = float("nan")
-        l_val = float(np.sum(stats.chi2.sf(d2, df=d)))
-        l_ratio = float(l_val / n_c)
+        l_val = float(np.sum(comp_w_fin * stats.chi2.sf(d2, df=df_eff)))
+        l_ratio = float(l_val / float(n_true))
         out[uid] = (iso_dist, l_ratio)
     return out
 
@@ -368,8 +432,9 @@ def _extract_snippets_batched_f32(
     *,
     channel_ids: Sequence[str] | None = None,
     batch_span_frames: int = 300_000,
+    max_gap_frames: int = 1024,
 ) -> np.ndarray:
-    """Read `(n_snips, snip_len, n_ch)` waveform snippets in `float32` via sorted batched chunk reads."""
+    """Read `(n_snips, snip_len, n_ch)` waveform snippets in `float32` via gap-bounded sorted chunk reads."""
     centers = np.asarray(frame_centers, dtype=np.int64)
     snip_len = int(pre_f) + int(post_f) + 1
     sub_ch = [str(c) for c in channel_ids] if channel_ids is not None else None
@@ -387,7 +452,11 @@ def _extract_snippets_batched_f32(
     while i < n_tot:
         b_s0 = int(sorted_c[i] - pre_f)
         j = i + 1
-        while j < n_tot and int(sorted_c[j] + post_f + 1) - b_s0 <= int(batch_span_frames):
+        while (
+            j < n_tot
+            and int(sorted_c[j] - sorted_c[j - 1]) <= int(max_gap_frames)
+            and int(sorted_c[j] + post_f + 1) - b_s0 <= int(batch_span_frames)
+        ):
             j += 1
         b_s1 = int(sorted_c[j - 1] + post_f + 1)
         chunk = np.asarray(
@@ -424,7 +493,7 @@ def _select_local_channel_indices(
         locs = np.asarray(wave_recording.get_channel_locations(), dtype=float)
         if locs.ndim == 2 and locs.shape[0] == n_ch and np.all(np.isfinite(locs)):
             d2 = np.sum((locs - locs[peak_ch_idx : peak_ch_idx + 1]) ** 2, axis=1)
-            order = sorted(range(n_ch), key=lambda idx: (float(d2[idx]), idx))
+            order = sorted(range(n_ch), key=lambda idx: (0 if idx == int(peak_ch_idx) else 1, float(d2[idx]), idx))
             return np.sort(np.asarray(order[:k_loc], dtype=int))
     except Exception:
         pass
@@ -536,10 +605,14 @@ def _compute_unit_metrics_and_templates(
         isi_ms = isis * 1000.0
         isi_hist_counts, _ = np.histogram(isi_ms[(isi_ms >= 0.0) & (isi_ms < 25.0)], bins=np.arange(0.0, 26.0, 1.0))
         isi_hist_json = json.dumps([int(c) for c in isi_hist_counts.tolist()])
-        # Hill et al. 2011 ISI violations ratio subtracting sorter censored dead-time tau_c
+        # Hill et al. 2011 ISI violations ratio subtracting effective censored dead-time tau_c
+        # (counting ALL violations < isi_thresh_s so sub-tau_c duplicate spikes never vanish!)
         tau_c_s = max(0.0, float(censored_period_ms) / 1000.0)
-        eff_refractory_s = max(isi_thresh_s - tau_c_s, 1e-4) if tau_c_s < isi_thresh_s else isi_thresh_s
-        if clean_dur_s > 0 and n_sp >= 2:
+        if tau_c_s >= isi_thresh_s:
+            isi_viol_ratio = float("nan")
+        elif clean_dur_s > 0 and n_sp >= 2:
+            eff_tau_c_s = min(tau_c_s, float(np.min(isis))) if isis.size > 0 else tau_c_s
+            eff_refractory_s = isi_thresh_s - eff_tau_c_s
             expected_rate = 2.0 * eff_refractory_s * (n_sp ** 2) / clean_dur_s
             isi_viol_ratio = float(n_isi_viol / expected_rate) if expected_rate > 0 else 0.0
         else:
@@ -724,14 +797,16 @@ def _compute_unit_metrics_and_templates(
             )
 
     # Sample deterministic clean spike-free background snippets for single-unit / small-cohort PCA isolation
+    # while tracking exact count of disjoint clean background windows (so fast-firing isolated single units
+    # in long recordings are never falsely given NaN isolation_distance due to the 1,500-snippet extraction cap!).
     cand_bg_arr = np.empty(0, dtype=np.int64)
+    n_total_clean_bg = 0
     if unit_wf_flat and analysis_spans:
         all_sp_sorted = (
             np.sort(np.concatenate(all_spike_frames_parts))
             if all_spike_frames_parts
             else np.empty(0, dtype=int)
         )
-        cand_bg: list[int] = []
         guard_f = snip_len + 2
         max_unit_snips = max((int(w.shape[0]) for w in unit_wf_flat.values()), default=0)
         target_bg = max(300, min(1500, max_unit_snips))
@@ -741,39 +816,64 @@ def _compute_unit_metrics_and_templates(
             ef_i = min(n_frames - post_f - 1, int(math.floor(float(e_span) * sf)) - post_f - 1)
             if ef_i > sf_i:
                 valid_span_bounds.append((sf_i, ef_i))
-        total_bg_frames = sum(ef_i - sf_i for sf_i, ef_i in valid_span_bounds)
-        step_f = max(snip_len, int(total_bg_frames // max(1, target_bg * 2))) if total_bg_frames > 0 else snip_len
+        clean_pts_parts: list[np.ndarray] = []
         for sf_i, ef_i in valid_span_bounds:
-            pts = np.arange(sf_i, ef_i, step_f, dtype=int)
-            for pt in pts:
-                if all_sp_sorted.size:
-                    pos = int(np.searchsorted(all_sp_sorted, pt))
-                    near_left = pos > 0 and abs(int(all_sp_sorted[pos - 1]) - int(pt)) < guard_f
-                    near_right = pos < all_sp_sorted.size and abs(int(all_sp_sorted[pos]) - int(pt)) < guard_f
-                    if near_left or near_right:
-                        continue
-                cand_bg.append(int(pt))
-                if len(cand_bg) >= target_bg:
-                    break
-            if len(cand_bg) >= target_bg:
-                break
-        if len(cand_bg) >= 3:
-            cand_bg_arr = np.asarray(cand_bg, dtype=np.int64)
+            pts = np.arange(sf_i, ef_i, snip_len, dtype=np.int64)
+            if pts.size == 0:
+                continue
+            if all_sp_sorted.size:
+                pos = np.searchsorted(all_sp_sorted, pts)
+                near_l = np.zeros(pts.size, dtype=bool)
+                has_l = pos > 0
+                near_l[has_l] = np.abs(all_sp_sorted[pos[has_l] - 1] - pts[has_l]) < guard_f
+                near_r = np.zeros(pts.size, dtype=bool)
+                has_r = pos < all_sp_sorted.size
+                near_r[has_r] = np.abs(all_sp_sorted[pos[has_r]] - pts[has_r]) < guard_f
+                pts = pts[~(near_l | near_r)]
+            if pts.size:
+                clean_pts_parts.append(pts)
+        if clean_pts_parts:
+            all_clean_bg = np.concatenate(clean_pts_parts)
+            n_total_clean_bg = int(all_clean_bg.size)
+            if n_total_clean_bg >= 3:
+                if n_total_clean_bg > target_bg:
+                    pick_bg = np.linspace(0, n_total_clean_bg - 1, target_bg, dtype=int)
+                    cand_bg_arr = all_clean_bg[pick_bg]
+                else:
+                    cand_bg_arr = all_clean_bg
 
+    unit_total_sp_map: dict[str, int] = {rec_u["uid"]: int(rec_u["num_spikes"]) for rec_u in unit_records}
     if use_local_iso:
         # High-channel silicon probes (> max_iso_ch): compute PCA isolation strictly in each unit's
         # local spatial neighborhood so 370+ distant noise channels never cause OOM or dilute Mahalanobis distance!
         iso_by_uid: dict[str, tuple[float, float]] = {uid: (float("nan"), float("nan")) for uid in unit_wf_flat}
+        locs_iso: np.ndarray | None = None
+        try:
+            cand_locs = np.asarray(wave_recording.get_channel_locations(), dtype=float)
+            if cand_locs.ndim == 2 and cand_locs.shape[0] == n_ch and np.all(np.isfinite(cand_locs)):
+                locs_iso = cand_locs
+        except Exception:
+            locs_iso = None
         hood_to_uids: dict[tuple[int, ...], list[str]] = {}
         for uid, hood in unit_local_idx.items():
             hood_to_uids.setdefault(hood, []).append(uid)
         for hood, target_uids in hood_to_uids.items():
             hood_set = set(hood)
+            hood_arr = np.asarray(hood, dtype=int)
             loc_ch_ids = [ch_list[i] for i in hood]
             local_wf_map: dict[str, np.ndarray] = {u: unit_wf_flat[u] for u in target_uids if u in unit_wf_flat}
-            # Include competing units whose peak channel falls inside this local neighborhood
+            # Include competing units whose peak channel falls inside OR within 60 um (or 2 contacts) of this neighborhood
             for other_u, other_pk in unit_peak_ch.items():
-                if other_u in local_wf_map or other_pk not in hood_set:
+                if other_u in local_wf_map:
+                    continue
+                is_near = other_pk in hood_set
+                if not is_near:
+                    if locs_iso is not None:
+                        d_min = float(np.min(np.hypot(locs_iso[hood_arr, 0] - locs_iso[other_pk, 0], locs_iso[hood_arr, 1] - locs_iso[other_pk, 1])))
+                        is_near = d_min <= 60.0
+                    else:
+                        is_near = int(np.min(np.abs(hood_arr - other_pk))) <= 2
+                if not is_near:
                     continue
                 other_f = unit_valid_frames.get(other_u)
                 if other_f is not None and other_f.size >= 3:
@@ -789,7 +889,12 @@ def _compute_unit_metrics_and_templates(
                 )
                 bg_bc = bg_snips - np.mean(bg_snips[:, :n_base, :], axis=1, keepdims=True)
                 bg_loc = bg_bc.reshape(bg_bc.shape[0], -1)
-            local_iso = _compute_isolation_metrics_by_unit(local_wf_map, bg_loc)
+            local_iso = _compute_isolation_metrics_by_unit(
+                local_wf_map,
+                bg_loc,
+                unit_total_spikes=unit_total_sp_map,
+                background_total_windows=n_total_clean_bg,
+            )
             for u in target_uids:
                 if u in local_iso:
                     iso_by_uid[u] = local_iso[u]
@@ -799,7 +904,12 @@ def _compute_unit_metrics_and_templates(
             bg_snips = _extract_snippets_batched_f32(wave_recording, cand_bg_arr, pre_f, post_f)
             bg_bc = bg_snips - np.mean(bg_snips[:, :n_base, :], axis=1, keepdims=True)
             bg_flat = bg_bc.reshape(bg_bc.shape[0], -1)
-        iso_by_uid = _compute_isolation_metrics_by_unit(unit_wf_flat, bg_flat)
+        iso_by_uid = _compute_isolation_metrics_by_unit(
+            unit_wf_flat,
+            bg_flat,
+            unit_total_spikes=unit_total_sp_map,
+            background_total_windows=n_total_clean_bg,
+        )
 
     # Pass 2: Evaluate automatic two-tier screening enforcing ALL configured strict_sua thresholds
     metric_rows: list[dict[str, Any]] = []
@@ -813,10 +923,12 @@ def _compute_unit_metrics_and_templates(
         amp_cutoff = float(rec_u["amplitude_cutoff"])
         iso_dist, l_ratio = iso_by_uid.get(uid, (float("nan"), float("nan")))
 
+        strict_max_isi_frac = min(usable_max_isi, float(curation_cfg.get("strict_max_isi_violation_fraction", 0.02)))
         passes_strict = (
             n_sp >= min_spikes
             and math.isfinite(snr) and snr >= strict_min_snr
             and math.isfinite(isi_viol_ratio) and isi_viol_ratio <= strict_max_isi
+            and isi_viol_frac <= strict_max_isi_frac
             and presence_ratio >= strict_min_pres
             and math.isfinite(amp_cutoff) and amp_cutoff <= strict_max_amp_cutoff
             and math.isfinite(iso_dist) and iso_dist >= strict_min_iso_dist
@@ -952,6 +1064,9 @@ def extract_channel_mua_products(
     filtering_cfg: Mapping[str, Any] | None = None,
     pad_s: float = 0.5,
     chunk_sec: float = 10.0,
+    neighbor_map: Mapping[str, Sequence[str]] | None = None,
+    taper_ms: float = 0.0,
+    already_bandpassed: bool = False,
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
     """Extract clean-interval channel-level MUA threshold crossings for zero-SUA fallback analyses."""
     fcfg = dict(filtering_cfg or {})
@@ -971,65 +1086,112 @@ def extract_channel_mua_products(
     lo_hz = float(fcfg.get("mua_low_hz", 300.0))
     hi_hz = min(float(fcfg.get("mua_high_hz", 6000.0)), 0.45 * sf)
     mad_k = float(fcfg.get("mua_threshold_mad_k", 4.5))
-    guard_s = max(0.0, float(fcfg.get("mua_edge_guard_ms", 10.0)) / 1000.0)
+    guard_s = max(0.0, float(fcfg.get("mua_edge_guard_ms", 10.0)) / 1000.0, float(taper_ms) / 1000.0)
     refrac = max(1, int(round(0.0008 * sf)))
-    use_bp = sf > 2.2 * lo_hz and hi_hz > lo_hz + 10.0
+    use_bp = (not bool(already_bandpassed)) and sf > 2.2 * lo_hz and hi_hz > lo_hz + 10.0
     sos = signal.butter(2, [lo_hz / (0.5 * sf), hi_hz / (0.5 * sf)], btype="bandpass", output="sos") if use_bp else None
 
-    # Compute per-channel clean analysis spans (subtracting domain masks + edge guard)
+    # Compute per-channel clean analysis spans (unioning reference neighbor masks when CAR/CMR is active
+    # so neighbor artifacts never leak into MUA spikes AND clean_duration_s matches clean_interval_map bit-for-bit!)
     clean_spans_by_ch: dict[str, list[tuple[float, float]]] = {}
     for cid in usable:
+        nbrs = list(neighbor_map.get(cid, ())) if neighbor_map else []
+        mask_chs = list(dict.fromkeys([cid, *nbrs]))
         ex = domain_masks_for_recording(
-            bad_intervals, recording_id, domain="WBC", channel_ids=[cid], pad_s=pad_s, total_duration_s=duration_s
+            bad_intervals, recording_id, domain="WBC", channel_ids=mask_chs, pad_s=pad_s, total_duration_s=duration_s
         )
         raw_clean = subtract_intervals(0.0, duration_s, ex)
         guarded = [(s + guard_s, e - guard_s) for s, e in raw_clean if (e - guard_s) > (s + guard_s)]
         clean_spans_by_ch[cid] = guarded
 
-    # Pass 1: Estimate robust MAD threshold strictly from clean spans per channel (never raw startup artifacts!)
+    # Pass 1: Estimate robust MAD threshold strictly from clean spans, batched by shared span set
+    # (prevents 384x redundant full-recording CAR/CMR evaluations on 384-ch Neuropixels probes!).
     target_est_frames = min(n_frames, max(256, int(round(15.0 * sf))))
+    sub_chunk_est = max(256, int(round(2.0 * sf)))
     ch_sd = np.full(len(usable), np.nan, dtype=np.float64)
+    span_groups_mua: dict[tuple[tuple[float, float], ...], list[tuple[int, str]]] = {}
     for ci, cid in enumerate(usable):
-        spans = clean_spans_by_ch[cid]
+        key_sp = tuple((round(float(a), 6), round(float(b), 6)) for a, b in clean_spans_by_ch[cid])
+        span_groups_mua.setdefault(key_sp, []).append((ci, cid))
+
+    for key_sp, grp_items in span_groups_mua.items():
+        grp_cis = [ci for ci, _ in grp_items]
+        grp_cids = [cid for _, cid in grp_items]
+        m_g = len(grp_cids)
         clean_bp_parts: list[np.ndarray] = []
         collected = 0
-        for s_sp, e_sp in spans:
+        for s_sp, e_sp in key_sp:
             if collected >= target_est_frames:
                 break
             sf_i = max(0, min(n_frames, int(math.ceil(float(s_sp) * sf))))
             ef_i = max(sf_i, min(n_frames, int(math.floor(float(e_sp) * sf))))
             if ef_i - sf_i < 32:
                 continue
-            take = min(ef_i - sf_i, target_est_frames - collected)
-            seg = np.asarray(
-                get_traces_in_uV(recording, segment_index=0, start_frame=sf_i, end_frame=sf_i + take, channel_ids=[cid]),
-                dtype=np.float64,
-            ).reshape(-1)
-            fin_s = np.isfinite(seg)
-            if not fin_s.all():
-                med_s = float(np.nanmedian(seg)) if fin_s.any() else 0.0
-                seg = np.where(fin_s, seg, med_s)
-            seg_bp = signal.sosfiltfilt(sos, seg) if (sos is not None and seg.size >= 32) else (seg - float(np.median(seg)))
-            clean_bp_parts.append(seg_bp)
-            collected += int(seg.size)
+            pos_f = sf_i
+            while pos_f < ef_i and collected < target_est_frames:
+                take = min(ef_i - pos_f, target_est_frames - collected, sub_chunk_est)
+                if take < 32:
+                    break
+                seg = np.asarray(
+                    get_traces_in_uV(recording, segment_index=0, start_frame=pos_f, end_frame=pos_f + take, channel_ids=grp_cids),
+                    dtype=np.float64,
+                )
+                if seg.ndim == 1:
+                    seg = seg[:, None]
+                fin_s = np.isfinite(seg)
+                if not fin_s.all():
+                    med_s = np.nanmedian(np.where(fin_s, seg, np.nan), axis=0, keepdims=True)
+                    med_s = np.where(np.isfinite(med_s), med_s, 0.0)
+                    seg = np.where(fin_s, seg, med_s)
+                seg_bp = (
+                    signal.sosfiltfilt(sos, seg, axis=0)
+                    if (sos is not None and seg.shape[0] >= 32)
+                    else (seg - np.median(seg, axis=0, keepdims=True))
+                )
+                clean_bp_parts.append(seg_bp.astype(np.float32, copy=False))
+                collected += int(seg.shape[0])
+                pos_f += take
         if not clean_bp_parts and n_frames >= 32:
-            seg = np.asarray(
-                get_traces_in_uV(recording, segment_index=0, start_frame=0, end_frame=target_est_frames, channel_ids=[cid]),
-                dtype=np.float64,
-            ).reshape(-1)
-            seg = np.where(np.isfinite(seg), seg, 0.0)
-            clean_bp_parts.append(signal.sosfiltfilt(sos, seg) if (sos is not None and seg.size >= 32) else (seg - float(np.median(seg))))
+            pos_f = 0
+            while pos_f < target_est_frames:
+                take = min(target_est_frames - pos_f, sub_chunk_est)
+                if take < 32:
+                    break
+                seg = np.asarray(
+                    get_traces_in_uV(recording, segment_index=0, start_frame=pos_f, end_frame=pos_f + take, channel_ids=grp_cids),
+                    dtype=np.float64,
+                )
+                if seg.ndim == 1:
+                    seg = seg[:, None]
+                seg = np.where(np.isfinite(seg), seg, 0.0)
+                seg_bp = (
+                    signal.sosfiltfilt(sos, seg, axis=0)
+                    if (sos is not None and seg.shape[0] >= 32)
+                    else (seg - np.median(seg, axis=0, keepdims=True))
+                )
+                clean_bp_parts.append(seg_bp.astype(np.float32, copy=False))
+                pos_f += take
         if clean_bp_parts:
-            pooled_bp = np.concatenate(clean_bp_parts)
-            sd_v = float(np.median(np.abs(pooled_bp - float(np.median(pooled_bp)))) / 0.6744897501960817)
-            if np.isfinite(sd_v) and sd_v > 1e-9:
-                ch_sd[ci] = sd_v
+            pooled_bp = np.vstack(clean_bp_parts)
+            del clean_bp_parts
+            med_b = np.median(pooled_bp, axis=0, keepdims=True)
+            sd_vec_b = np.median(np.abs(pooled_bp - med_b), axis=0) / 0.6744897501960817
+            for loc_i, ci in enumerate(grp_cis):
+                sd_v = float(sd_vec_b[loc_i])
+                if np.isfinite(sd_v) and sd_v > 1e-9:
+                    ch_sd[ci] = sd_v
+            del pooled_bp
     ch_thresh = np.where(np.isfinite(ch_sd) & (ch_sd > 1e-9), mad_k * ch_sd, np.nan)
 
     # Pass 2: Overlap-padded chunked streaming peak detection strictly inside clean guarded spans
+    # Run find_peaks on the padded trace [read_s, read_e) and retain peaks landing in [f0, f1)
+    # so boundary peaks are never missed or double-counted across chunk seams, accumulating NumPy arrays (low RAM!).
     chunk_f = max(256, int(round(float(chunk_sec) * sf)))
-    pad_f = min(int(round(0.10 * sf)), max(0, n_frames // 4)) if sos is not None else 0
-    spike_rows: list[dict[str, Any]] = []
+    pad_f = min(max(refrac + 2, int(round(0.10 * sf))), max(0, n_frames // 4))
+    ch_id_parts: list[np.ndarray] = []
+    mua_key_parts: list[np.ndarray] = []
+    time_parts: list[np.ndarray] = []
+    amp_parts: list[np.ndarray] = []
     counts_by_ch = {cid: 0 for cid in usable}
     for f0 in range(0, n_frames, chunk_f):
         f1 = min(n_frames, f0 + chunk_f)
@@ -1048,34 +1210,33 @@ def extract_channel_mua_products(
             arr = np.where(fin, arr, 0.0)
         bp_pad = signal.sosfiltfilt(sos, arr, axis=0) if sos is not None else (arr - np.median(arr, axis=0, keepdims=True))
         inner_l = f0 - read_s
-        bp = bp_pad[inner_l : inner_l + (f1 - f0), :]
+        inner_r = inner_l + (f1 - f0)
         for ci, cid in enumerate(usable):
             thr = float(ch_thresh[ci])
             spans = clean_spans_by_ch[cid]
             if not (np.isfinite(thr) and thr > 0.0) or not spans:
                 continue
-            neg = -bp[:, ci]
-            peaks, _ = signal.find_peaks(neg, height=thr, distance=refrac)
-            if not peaks.size:
+            neg_pad = -bp_pad[:, ci]
+            peaks_pad, _ = signal.find_peaks(neg_pad, height=thr, distance=refrac)
+            if not peaks_pad.size:
                 continue
-            t_p = (f0 + peaks) / sf
+            in_chunk = (peaks_pad >= inner_l) & (peaks_pad < inner_r)
+            peaks_in = peaks_pad[in_chunk]
+            if not peaks_in.size:
+                continue
+            t_p = (read_s + peaks_in) / sf
             keep = mask_times_to_intervals(t_p, spans)
             if not np.any(keep):
                 continue
-            kept_t = t_p[keep]
-            kept_amp = neg[peaks[keep]]
+            kept_t = t_p[keep].astype(np.float64, copy=False)
+            kept_amp = neg_pad[peaks_in[keep]].astype(np.float32, copy=False)
+            n_k = int(kept_t.size)
             mua_key = f"{recording_id}__mua__{cid}"
-            counts_by_ch[cid] += int(kept_t.size)
-            for tv, av in zip(kept_t.tolist(), kept_amp.tolist()):
-                spike_rows.append(
-                    {
-                        "recording_id": str(recording_id),
-                        "channel_id": cid,
-                        "mua_key": mua_key,
-                        "time_s": float(tv),
-                        "amplitude_uV": float(av),
-                    }
-                )
+            counts_by_ch[cid] += n_k
+            ch_id_parts.append(np.full(n_k, cid, dtype=object))
+            mua_key_parts.append(np.full(n_k, mua_key, dtype=object))
+            time_parts.append(kept_t)
+            amp_parts.append(kept_amp)
 
     sum_rows: list[dict[str, Any]] = []
     for ci, cid in enumerate(usable):
@@ -1093,8 +1254,22 @@ def extract_channel_mua_products(
                 "threshold_uV": float(ch_thresh[ci]) if np.isfinite(ch_thresh[ci]) else np.nan,
             }
         )
+    if time_parts:
+        n_tot_sp = sum(int(tp.size) for tp in time_parts)
+        sp_df = pd.DataFrame(
+            {
+                "recording_id": np.full(n_tot_sp, str(recording_id), dtype=object),
+                "channel_id": np.concatenate(ch_id_parts),
+                "mua_key": np.concatenate(mua_key_parts),
+                "time_s": np.concatenate(time_parts),
+                "amplitude_uV": np.concatenate(amp_parts).astype(np.float64, copy=False),
+            },
+            columns=sp_cols,
+        )
+    else:
+        sp_df = pd.DataFrame(columns=sp_cols)
     return (
-        pd.DataFrame(spike_rows, columns=sp_cols) if spike_rows else pd.DataFrame(columns=sp_cols),
+        sp_df,
         pd.DataFrame(sum_rows, columns=sum_cols) if sum_rows else pd.DataFrame(columns=sum_cols),
     )
 
@@ -1110,12 +1285,13 @@ def compute_sorting_provenance_binding(
     input_reference_status: str = "unknown",
     region_by_channel: Mapping[str, str] | None = None,
     geometry_xy: Mapping[str, tuple[float, float]] | None = None,
+    base_dir: str | Path | None = None,
 ) -> dict[str, Any]:
     """Compute deterministic provenance hashes binding spike sorting to raw WBC source, config, reference & QC masks."""
     row = dict(recording_row or {})
 
-    def _pick(pref_k: str, base_k: str) -> str:
-        for k in (pref_k, base_k):
+    def _pick(*keys: str) -> str:
+        for k in keys:
             v = row.get(k)
             if v is not None and not (isinstance(v, float) and np.isnan(v)) and not pd.isna(v):
                 s = str(v).strip()
@@ -1140,14 +1316,20 @@ def compute_sorting_provenance_binding(
         return s
 
     raw_fpath = _pick("wbc_file_path", "file_path")
-    resolved_fpath = str(Path(raw_fpath).expanduser().resolve()) if raw_fpath else ""
+    if raw_fpath:
+        p_raw = Path(raw_fpath).expanduser()
+        if not p_raw.is_absolute() and base_dir is not None:
+            p_raw = Path(base_dir).expanduser().resolve() / p_raw
+        resolved_fpath = str(p_raw.resolve())
+    else:
+        resolved_fpath = ""
     source_fp = input_fingerprint(resolved_fpath) if resolved_fpath else {"kind": "unspecified"}
 
     stream_spec = {
         "file_format": _pick("wbc_file_format", "file_format").lower(),
         "sampling_rate_hz": _norm_num_str(_pick("wbc_sampling_rate_hz", "sampling_rate_hz")),
         "dtype": _pick("wbc_dtype", "dtype"),
-        "num_channels": _norm_num_str(_pick("wbc_num_channels", "num_channels")),
+        "num_channels": _norm_num_str(_pick("wbc_num_channels", "wbc_n_channels", "num_channels", "n_channels")),
         "channel_ids": _pick("wbc_channel_ids", "channel_ids"),
         "stream_id": _norm_stream_id(_pick("wbc_stream_id", "stream_id")),
         "stream_name": _pick("wbc_stream_name", "stream_name"),
@@ -1266,6 +1448,7 @@ def sort_recording(
     region_by_channel: Mapping[str, str] | None = None,
     geometry_xy: Mapping[str, tuple[float, float]] | None = None,
     recording_row: Mapping[str, Any] | None = None,
+    base_dir: str | Path | None = None,
 ) -> dict[str, Any]:
     """Run fail-closed masked spike sorting with continuous-axis tapered blanking & explicit referencing."""
     import spikeinterface.preprocessing as spre
@@ -1302,6 +1485,7 @@ def sort_recording(
         reference_groups=ref_groups_cfg,
         sorting_reference_map=sort_ref_map,
         allow_overlapping_reference_groups=allow_overlap_ref,
+        spike_reference_local_radius_um=local_radius,
         has_real_geometry=has_real_geom,
     )
     if hw_errors:
@@ -1343,15 +1527,35 @@ def sort_recording(
 
     import inspect
 
-    _bp_sig_params = set(inspect.signature(spre.bandpass_filter).parameters.keys())
+    _bp_params = inspect.signature(spre.bandpass_filter).parameters
+    _bp_has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in _bp_params.values())
+    _hp_fn = getattr(spre, "highpass_filter", None)
+    _hp_params = inspect.signature(_hp_fn).parameters if _hp_fn is not None else {}
+    _hp_has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in _hp_params.values())
 
     def _bandpass(rec_in: Any, lo_hz: float, hi_hz: float, ftype: str, order: int) -> Any:
         kw: dict[str, Any] = {"freq_min": lo_hz, "freq_max": hi_hz, "dtype": "float32"}
-        if "ftype" in _bp_sig_params:
+        if "ftype" in _bp_params or _bp_has_var_kw:
             kw["ftype"] = ftype
-        if "filter_order" in _bp_sig_params:
+        if "filter_order" in _bp_params or _bp_has_var_kw:
             kw["filter_order"] = int(order)
-        return spre.bandpass_filter(rec_in, **kw)
+        try:
+            return spre.bandpass_filter(rec_in, **kw)
+        except TypeError:
+            return spre.bandpass_filter(rec_in, freq_min=lo_hz, freq_max=hi_hz, dtype="float32")
+
+    def _highpass(rec_in: Any, lo_hz: float, ftype: str, order: int) -> Any:
+        if _hp_fn is None:
+            return _bandpass(rec_in, lo_hz, min(sp_hi, 0.45 * sf), ftype, order)
+        kw: dict[str, Any] = {"freq_min": lo_hz, "dtype": "float32"}
+        if "ftype" in _hp_params or _hp_has_var_kw:
+            kw["ftype"] = ftype
+        if "filter_order" in _hp_params or _hp_has_var_kw:
+            kw["filter_order"] = int(order)
+        try:
+            return _hp_fn(rec_in, **kw)
+        except TypeError:
+            return _hp_fn(rec_in, freq_min=lo_hz, dtype="float32")
 
     sub_rec = recording.select_channels(usable_list)
 
@@ -1361,9 +1565,11 @@ def sort_recording(
     # Resolve independent reference groups BEFORE splitting into sorting jobs
     if spike_ref != "none":
         if ref_scope == "hardware_group":
+            usable_set_rg = set(usable_list)
             resolved_ref_groups = {
-                gid: [c for c in members if c in set(usable_list)]
+                gid: mems
                 for gid, members in ref_groups_cfg.items()
+                if (mems := [c for c in members if c in usable_set_rg])
             }
         elif ref_scope == "region":
             if not region_by_channel:
@@ -1375,13 +1581,27 @@ def sort_recording(
                     raise ValueError(f"Channel {c!r} missing region mapping for region-scoped reference")
                 resolved_ref_groups.setdefault(str(reg), []).append(c)
         elif ref_scope == "local_geometry":
-            resolved_ref_groups = {"local_geometry": usable_list}
+            if not geometry_xy:
+                raise ValueError("spike_reference_scope='local_geometry' requires physical geometry coordinates")
+            annulus_nbrs_all = build_annulus_neighbors(
+                usable_list,
+                geometry_xy,
+                inner_radius_um=float(local_radius[0]),
+                outer_radius_um=float(local_radius[1]),
+                insufficient_neighbor_policy=insuff_policy,
+                region_by_channel=region_by_channel,
+                allow_cross_region_reference=allow_cross_reg,
+            )
+            resolved_ref_groups = {
+                cid: [cid, *nbrs] for cid, nbrs in annulus_nbrs_all.items() if nbrs
+            }
         else:
             resolved_ref_groups = dict(sorting_jobs)
         region_audit = audit_cross_region_reference(
             resolved_ref_groups, region_by_channel, allow_cross_region_reference=allow_cross_reg
         )
     else:
+        annulus_nbrs_all = {}
         resolved_ref_groups = {}
         region_audit = {"status": "no_offline_reference", "cross_region_groups": [], "override_used": False}
 
@@ -1406,7 +1626,10 @@ def sort_recording(
             mask_key = str(job_id)
             pop_key = (tuple(prep_channels), "none")
         elif ref_scope == "local_geometry":
-            prep_channels = list(usable_list)
+            needed_set = set(job_channels)
+            for jc in job_channels:
+                needed_set.update(annulus_nbrs_all.get(jc, ()))
+            prep_channels = [c for c in usable_list if c in needed_set]
             job_ref_groups = resolved_ref_groups
             mask_key = f"localgeom__{job_id}"
             pop_key = (tuple(prep_channels), "local_geometry")
@@ -1415,19 +1638,43 @@ def sort_recording(
                 rg_id = sort_ref_map[job_id]
                 prep_channels = list(resolved_ref_groups[rg_id])
                 job_ref_groups = {rg_id: prep_channels}
+                rg_tag = str(rg_id)
             else:
-                # Find reference group covering job_channels
+                # Find reference group(s) covering job_channels (supports multi-region / multi-bank grouped probes!)
+                job_ch_set = set(job_channels)
                 matching = [
                     (rg_id, members)
                     for rg_id, members in resolved_ref_groups.items()
-                    if set(job_channels).issubset(set(members))
+                    if job_ch_set.issubset(set(members))
                 ]
-                if not matching:
-                    raise ValueError(f"No reference group covers sorting job {job_id!r} ({job_channels})")
-                rg_id, prep_channels = matching[0]
-                job_ref_groups = {rg_id: list(prep_channels)}
-            mask_key = f"ref_{rg_id}__{job_id}"
-            pop_key = (tuple(prep_channels), f"ref_{rg_id}")
+                if matching:
+                    rg_id, prep_channels = matching[0]
+                    job_ref_groups = {rg_id: list(prep_channels)}
+                    rg_tag = str(rg_id)
+                else:
+                    covering = [
+                        (rg_id, list(members))
+                        for rg_id, members in resolved_ref_groups.items()
+                        if job_ch_set & set(members)
+                    ]
+                    covered_union: set[str] = set()
+                    seen_cov_ch: dict[str, str] = {}
+                    for cov_id, cov_mems in covering:
+                        for c_m in cov_mems:
+                            if c_m in seen_cov_ch:
+                                raise ValueError(
+                                    f"Sorting job {job_id!r} spans overlapping reference groups {seen_cov_ch[c_m]!r} and {cov_id!r} "
+                                    f"sharing channel {c_m!r}; use disjoint region/hardware groups or explicit sorting_reference_map."
+                                )
+                            seen_cov_ch[c_m] = str(cov_id)
+                        covered_union.update(cov_mems)
+                    if not covering or not job_ch_set.issubset(covered_union):
+                        raise ValueError(f"No reference group covers sorting job {job_id!r} ({job_channels})")
+                    job_ref_groups = {cov_id: cov_mems for cov_id, cov_mems in covering}
+                    prep_channels = [c for c in usable_list if c in covered_union]
+                    rg_tag = "+".join(str(cov_id) for cov_id, _ in covering)
+            mask_key = f"ref_{rg_tag}__{job_id}"
+            pop_key = (tuple(prep_channels), f"ref_{rg_tag}")
 
         # Union masks across full reference preparation population so no bad contact exports artifacts via CAR/CMR
         masked_s = domain_masks_for_recording(
@@ -1454,18 +1701,37 @@ def sort_recording(
             sort_ref_rec, wave_ref_rec, nb_map = prep_graph_cache[pop_key]
         else:
             prep_rec = sub_rec.select_channels(prep_channels)
-            # Remove per-channel DC baseline BEFORE half-cosine blanking to prevent DC-step bandpass ringing!
-            try:
-                centered_rec = spre.center(prep_rec, mode="median", dtype="float32")
-            except Exception:
-                centered_rec = prep_rec
-            # Apply continuous-axis half-cosine tapered blanking BEFORE filtering!
-            tapered = TaperedMaskRecording(centered_rec, masked_intervals_s=masked_s, taper_ms=taper_ms)
+            # Estimate deterministic NaN-safe per-channel median DC baseline strictly from stratified windows
+            # (never letting unmasked NaN dropouts poison `spre.center` into all-NaN -> all-0.0 channels!).
+            med_win_f = min(n_frames, max(64, int(round(2.0 * sf))))
+            med_starts = (
+                [0]
+                if n_frames <= med_win_f
+                else sorted(set(np.linspace(0, n_frames - med_win_f, num=8, dtype=int).tolist()))
+            )
+            med_parts = [
+                np.asarray(
+                    get_traces_in_uV(prep_rec, segment_index=0, start_frame=st_m, end_frame=st_m + med_win_f),
+                    dtype=np.float32,
+                )
+                for st_m in med_starts
+            ]
+            med_stack = np.vstack(med_parts) if med_parts else np.zeros((1, len(prep_channels)), dtype=np.float32)
+            dc_med_uV = np.nanmedian(np.where(np.isfinite(med_stack), med_stack, np.nan), axis=0)
+            dc_med_uV = np.where(np.isfinite(dc_med_uV), dc_med_uV, 0.0).astype(np.float32)
+            # Scale to uV, remove NaN-safe DC baseline, replace NaNs with 0, and apply continuous-axis cosine taper BEFORE filtering!
+            tapered = TaperedMaskRecording(
+                prep_rec,
+                masked_intervals_s=masked_s,
+                taper_ms=taper_ms,
+                dc_offset_uV=dc_med_uV,
+            )
 
-            # Bandpass filter for waveform branch (and MS5 sorting branch) honoring configured filter type & order
+            # Bandpass filter for waveform branch (and MS5 sorting branch) honoring configured filter type & order.
+            # For Kilosort4 + nonlinear CMR, high-pass BEFORE CMR so slow LFP/DC gradients never rank channels!
             wave_filt = _bandpass(tapered, wf_lo, wf_hi, wf_ftype, wf_order)
             if sorter_name == "kilosort4":
-                sort_base = tapered  # Kilosort4 owns its internal HPF on continuous tapered axis
+                sort_base = _highpass(tapered, sp_lo, sp_ftype, sp_order) if spike_ref == "cmr" else tapered
             elif wf_lo == sp_lo and wf_hi == sp_hi and wf_ftype == sp_ftype and wf_order == sp_order:
                 sort_base = wave_filt
             else:
@@ -1480,6 +1746,8 @@ def sort_recording(
                 geometry_xy=geometry_xy,
                 local_radius_um=(float(local_radius[0]), float(local_radius[1])),
                 insufficient_neighbor_policy=insuff_policy,
+                region_by_channel=region_by_channel,
+                allow_cross_region_reference=allow_cross_reg,
             )
             if sort_base is wave_filt:
                 wave_ref_rec = sort_ref_rec
@@ -1492,6 +1760,8 @@ def sort_recording(
                     geometry_xy=geometry_xy,
                     local_radius_um=(float(local_radius[0]), float(local_radius[1])),
                     insufficient_neighbor_policy=insuff_policy,
+                    region_by_channel=region_by_channel,
+                    allow_cross_region_reference=allow_cross_reg,
                 )
             prep_graph_cache[pop_key] = (sort_ref_rec, wave_ref_rec, nb_map)
 
@@ -1535,14 +1805,15 @@ def sort_recording(
         job_bin_dir = prepared_wbc_dir / f"job_{job_slug}"
         if job_bin_dir.exists():
             shutil.rmtree(job_bin_dir)
+        n_jobs_cfg = max(1, int(sort_cfg.get("n_jobs", 1) or 1))
         saved_wave = job_wave_rec.save(
-            format="binary", folder=job_bin_dir / "wave", n_jobs=1, chunk_duration="1s", progress_bar=False
+            format="binary", folder=job_bin_dir / "wave", n_jobs=n_jobs_cfg, chunk_duration="1s", progress_bar=False
         )
         if sorter_name != "kilosort4" and wf_lo == sp_lo and wf_hi == sp_hi and wf_ftype == sp_ftype and wf_order == sp_order:
             saved_sort = saved_wave
         else:
             saved_sort = job_sort_rec.save(
-                format="binary", folder=job_bin_dir / "sort", n_jobs=1, chunk_duration="1s", progress_bar=False
+                format="binary", folder=job_bin_dir / "sort", n_jobs=n_jobs_cfg, chunk_duration="1s", progress_bar=False
             )
 
         # Run sorter
@@ -1565,7 +1836,7 @@ def sort_recording(
                     "filter": False,
                     "whiten": True,
                     "scheme2_training_duration_sec": min(300, max(10, int(duration_s))),
-                    "n_jobs": 1,
+                    "n_jobs": n_jobs_cfg,
                     "progress_bar": False,
                 }
                 if mode in {"per_channel", "tetrode"}:
@@ -1588,12 +1859,25 @@ def sort_recording(
                     **ms_params,
                 )
             elif sorter_name == "kilosort4":
-                ks_params = {
+                defaults_ks4 = ss.get_default_sorter_params("kilosort4")
+                n_job_ch = len(job_channels)
+                do_corr = bool(sort_cfg.get("kilosort4_do_correction", True))
+                cfg_nblocks = sort_cfg.get("kilosort4_nblocks")
+                ks_params: dict[str, Any] = {
                     "highpass_cutoff": float(sp_lo),
                     "do_CAR": False,  # ALWAYS disabled; explicit reference already applied
-                    "do_correction": bool(sort_cfg.get("kilosort4_do_correction", True)),
+                    "do_correction": do_corr if n_job_ch >= 16 else False,
                     "torch_device": str(sort_cfg.get("kilosort4_torch_device", "auto")),
                 }
+                if "nearest_chans" in defaults_ks4:
+                    def_nc = int(defaults_ks4.get("nearest_chans") or 10)
+                    ks_params["nearest_chans"] = max(1, min(def_nc, n_job_ch))
+                if "nblocks" in defaults_ks4:
+                    if n_job_ch < 16:
+                        ks_params["nblocks"] = 0
+                    elif cfg_nblocks is not None:
+                        ks_params["nblocks"] = max(0, int(cfg_nblocks))
+                ks_params = {k: v for k, v in ks_params.items() if k in defaults_ks4}
                 sorting_obj = ss.run_sorter(
                     "kilosort4",
                     saved_sort,
@@ -1653,40 +1937,180 @@ def sort_recording(
     spikes_df = pd.concat(non_empty_spikes, ignore_index=True) if non_empty_spikes else pd.DataFrame(
         columns=["recording_id", "unit_key", "unit_id", "mask_key", "time_s"]
     )
-    # Section B: Optional channel-level MUA fallback stream on usable contacts (respecting bad_intervals + edge guard)
+    # Section B: Optional channel-level MUA fallback stream on usable contacts (respecting spike_reference + masks)
     n_mua_channels = 0
     if bool(sort_cfg.get("enable_channel_mua", True)):
-        mua_sp_df, mua_sum_df = extract_channel_mua_products(
+        shared_wbc_masks = domain_masks_for_recording(
+            bad_intervals,
+            recording_id,
+            domain="WBC",
+            channel_ids=(),
+            pad_s=pad_s,
+            total_duration_s=duration_s,
+        )
+        mua_med_win_f = min(n_frames, max(64, int(round(2.0 * sf))))
+        mua_med_starts = (
+            [0]
+            if n_frames <= mua_med_win_f
+            else sorted(set(np.linspace(0, n_frames - mua_med_win_f, num=8, dtype=int).tolist()))
+        )
+        mua_med_parts = [
+            np.asarray(
+                get_traces_in_uV(sub_rec, segment_index=0, start_frame=st_m, end_frame=st_m + mua_med_win_f),
+                dtype=np.float32,
+            )
+            for st_m in mua_med_starts
+        ]
+        mua_med_stack = np.vstack(mua_med_parts) if mua_med_parts else np.zeros((1, len(usable_list)), dtype=np.float32)
+        mua_dc_med = np.nanmedian(np.where(np.isfinite(mua_med_stack), mua_med_stack, np.nan), axis=0)
+        mua_dc_med = np.where(np.isfinite(mua_dc_med), mua_dc_med, 0.0).astype(np.float32)
+        mua_base_rec = TaperedMaskRecording(
             sub_rec,
+            masked_intervals_s=shared_wbc_masks,
+            taper_ms=taper_ms,
+            dc_offset_uV=mua_dc_med,
+        )
+        # Bandpass BEFORE spatial CAR/CMR so nonlinear median referencing never ranks channels by slow LFP/DC!
+        mua_lo_hz = float(filt_cfg.get("mua_low_hz", 300.0))
+        mua_hi_hz = min(float(filt_cfg.get("mua_high_hz", 6000.0)), 0.45 * sf)
+        mua_did_bp = bool(sf > 2.2 * mua_lo_hz and mua_hi_hz > mua_lo_hz + 10.0)
+        if mua_did_bp:
+            mua_base_rec = _bandpass(mua_base_rec, mua_lo_hz, mua_hi_hz, sp_ftype, 2)
+        mua_rec = mua_base_rec
+        mua_nb_map: dict[str, list[str]] = {cid: [] for cid in usable_list}
+        if spike_ref != "none":
+            has_overlap_rgs = False
+            if ref_scope != "local_geometry" and resolved_ref_groups:
+                seen_mua_rg: set[str] = set()
+                for mems_r in resolved_ref_groups.values():
+                    if seen_mua_rg & set(mems_r):
+                        has_overlap_rgs = True
+                        break
+                    seen_mua_rg.update(mems_r)
+            if has_overlap_rgs:
+                from .reference import ExactLocalReferenceRecording
+
+                if region_by_channel:
+                    audit_cross_region_reference(
+                        resolved_ref_groups,
+                        region_by_channel,
+                        allow_cross_region_reference=allow_cross_reg,
+                    )
+                owner_rg_by_ch: dict[str, list[str]] = {}
+                for j_id, j_chs in sorting_jobs.items():
+                    if sort_ref_map and j_id in sort_ref_map and sort_ref_map[j_id] in resolved_ref_groups:
+                        pool = list(dict.fromkeys(resolved_ref_groups[sort_ref_map[j_id]]))
+                        for jc in j_chs:
+                            owner_rg_by_ch.setdefault(jc, pool)
+                for mems_r in resolved_ref_groups.values():
+                    pool = list(dict.fromkeys(mems_r))
+                    for c_m in pool:
+                        owner_rg_by_ch.setdefault(c_m, pool)
+                mua_nb_map = {
+                    cid: [other for other in owner_rg_by_ch.get(cid, ()) if other != cid]
+                    for cid in usable_list
+                }
+                mua_rec = ExactLocalReferenceRecording(
+                    mua_base_rec,
+                    neighbors_by_channel=mua_nb_map,
+                    operator="average" if spike_ref == "car" else "median",
+                )
+            elif ref_scope != "local_geometry":
+                mua_rgs = {
+                    gid: list(dict.fromkeys(mems))
+                    for gid, mems in resolved_ref_groups.items()
+                    if len(dict.fromkeys(mems)) >= 2
+                }
+                if not mua_rgs:
+                    mua_rec = mua_base_rec
+                    mua_nb_map = {cid: [] for cid in usable_list}
+                elif len({c for mems in mua_rgs.values() for c in mems}) < len(usable_list):
+                    from .reference import ExactLocalReferenceRecording
+
+                    if region_by_channel:
+                        audit_cross_region_reference(
+                            mua_rgs,
+                            region_by_channel,
+                            allow_cross_region_reference=allow_cross_reg,
+                        )
+                    owner_m: dict[str, list[str]] = {}
+                    for mems in mua_rgs.values():
+                        for cm in mems:
+                            owner_m.setdefault(cm, mems)
+                    mua_nb_map = {
+                        cid: [other for other in owner_m.get(cid, ()) if other != cid]
+                        for cid in usable_list
+                    }
+                    mua_rec = ExactLocalReferenceRecording(
+                        mua_base_rec,
+                        neighbors_by_channel=mua_nb_map,
+                        operator="average" if spike_ref == "car" else "median",
+                    )
+                else:
+                    mua_rec, mua_nb_map = apply_explicit_reference(
+                        mua_base_rec,
+                        method=spike_ref,
+                        scope=ref_scope,
+                        reference_groups=mua_rgs,
+                        geometry_xy=geometry_xy,
+                        local_radius_um=(float(local_radius[0]), float(local_radius[1])),
+                        insufficient_neighbor_policy=insuff_policy,
+                        region_by_channel=region_by_channel,
+                        allow_cross_region_reference=allow_cross_reg,
+                    )
+            else:
+                mua_rec, mua_nb_map = apply_explicit_reference(
+                    mua_base_rec,
+                    method=spike_ref,
+                    scope=ref_scope,
+                    reference_groups=resolved_ref_groups,
+                    geometry_xy=geometry_xy,
+                    local_radius_um=(float(local_radius[0]), float(local_radius[1])),
+                    insufficient_neighbor_policy=insuff_policy,
+                    region_by_channel=region_by_channel,
+                    allow_cross_region_reference=allow_cross_reg,
+                )
+        mua_guard_ms = max(float(filt_cfg.get("mua_edge_guard_ms", 10.0)), float(taper_ms))
+        mua_sp_df, mua_sum_df = extract_channel_mua_products(
+            mua_rec,
             recording_id=recording_id,
             usable_channel_ids=usable_list,
             bad_intervals=bad_intervals,
             filtering_cfg=filt_cfg,
             pad_s=pad_s,
+            neighbor_map=mua_nb_map,
+            taper_ms=taper_ms,
+            already_bandpassed=mua_did_bp,
         )
         write_table_pair(sorting_dir, "channel_mua_spikes", mua_sp_df)
         write_table_pair(sorting_dir, "channel_mua_summary", mua_sum_df)
         n_mua_channels = int(len(mua_sum_df))
-        mua_guard_ms = float(filt_cfg.get("mua_edge_guard_ms", 10.0))
         for cid in usable_list:
+            mua_mask_chs = [cid] if spike_ref == "none" else list(dict.fromkeys([cid, *mua_nb_map.get(cid, [])]))
             mua_masked_s = domain_masks_for_recording(
                 bad_intervals,
                 recording_id,
                 domain="WBC",
-                channel_ids=[cid],
+                channel_ids=mua_mask_chs,
                 pad_s=pad_s,
                 total_duration_s=duration_s,
             )
             mua_iv_df = build_clean_interval_map(
                 recording_id=recording_id,
                 mask_key=f"mua__{cid}",
-                mask_channels=[cid],
+                mask_channels=mua_mask_chs,
                 masked_intervals_s=mua_masked_s,
                 total_duration_s=duration_s,
                 boundary_exclusion_ms=mua_guard_ms,
-                silence_taper_ms=None,
+                silence_taper_ms=taper_ms,
             )
             all_intervals.append(mua_iv_df)
+    else:
+        for stale_mua_stem in ("channel_mua_spikes", "channel_mua_summary"):
+            for ext_m in (".parquet", ".csv"):
+                stale_mua_p = sorting_dir / f"{stale_mua_stem}{ext_m}"
+                if stale_mua_p.exists():
+                    stale_mua_p.unlink()
 
     non_empty_intervals = [d for d in all_intervals if not d.empty]
     intervals_df = pd.concat(non_empty_intervals, ignore_index=True) if non_empty_intervals else pd.DataFrame()
@@ -1723,6 +2147,7 @@ def sort_recording(
         input_reference_status=input_reference_status,
         region_by_channel=region_by_channel,
         geometry_xy=geometry_xy,
+        base_dir=base_dir,
     )
     manifest_inputs: list[str | Path] = []
     if provenance_binding["wbc_source_path"] and Path(provenance_binding["wbc_source_path"]).exists():

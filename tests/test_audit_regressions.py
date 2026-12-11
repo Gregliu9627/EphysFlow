@@ -99,6 +99,7 @@ def test_p1_default_mountainsort5_cli_succeeds_without_invalid_params(
     tt_groups: str,
 ) -> None:
     """Default mountainsort5 sorter must succeed under SI 0.103.0 in both per_channel and tetrode modes."""
+    pytest.importorskip("mountainsort5")
     raw_dir = tmp_path / "raw"
     raw_dir.mkdir()
     proj_dir = tmp_path / "study"
@@ -1173,6 +1174,7 @@ def test_r5_p1_in_place_separate_lfp_replacement_blocks_resume_until_precheck(tm
 
 def test_r5_p1_tetrode_adding_physical_geometry_blocks_resume_until_upstream(tmp_path: Path) -> None:
     """Adding physical coordinates to a tetrode project MUST invalidate computational-layout sorting."""
+    pytest.importorskip("mountainsort5")
     raw_dir = tmp_path / "raw"
     raw_dir.mkdir()
     proj_dir = tmp_path / "study"

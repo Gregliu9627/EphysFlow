@@ -48,17 +48,21 @@ class EventEpochEngine:
         baseline_stop_s: float,
         response_start_s: float,
         response_stop_s: float,
+        check_cross_event_names: bool = False,
     ) -> tuple[pd.DataFrame, pd.DataFrame]:
         """Audit pairwise inferential-union (`B_i U R_i`) overlaps and return `(retained_events, overlap_qc)`."""
         if baseline_start_s >= baseline_stop_s or response_start_s >= response_stop_s:
             raise ValueError("baseline/response start must precede stop")
         target_ev = str(event_name).strip()
         target_rid = str(self.clock.recording_id).strip()
-        ev = events.copy()
-        ev = ev.loc[
-            (ev["recording_id"].astype(str).str.strip() == target_rid)
-            & (ev["event_name"].astype(str).str.strip() == target_ev)
-        ].sort_values("event_time_s").reset_index(drop=True)
+        rec_ev_all = events.loc[events["recording_id"].astype(str).str.strip() == target_rid].copy()
+        if not rec_ev_all.empty and "event_time_s" in rec_ev_all.columns:
+            rec_ev_all["event_time_s"] = pd.to_numeric(rec_ev_all["event_time_s"], errors="coerce")
+        ev = (
+            rec_ev_all.loc[rec_ev_all["event_name"].astype(str).str.strip() == target_ev]
+            .sort_values("event_time_s", kind="mergesort")
+            .reset_index(drop=True)
+        )
         if ev.empty:
             return ev, pd.DataFrame(columns=["recording_id", "event_id_a", "event_id_b", "overlap_s"])
 
@@ -99,6 +103,36 @@ class EventEpochEngine:
                     conflicted_ids.add(ids[i])
                     conflicted_ids.add(ids[j])
 
+        if check_cross_event_names:
+            other_ev = rec_ev_all.loc[rec_ev_all["event_name"].astype(str).str.strip() != target_ev].sort_values(
+                "event_time_s"
+            )
+            if not other_ev.empty:
+                other_times = pd.to_numeric(other_ev["event_time_s"], errors="coerce").to_numpy(float)
+                other_ids = other_ev["event_id"].astype(str).tolist()
+                other_spans = [
+                    merge_intervals([(float(to + b0), float(to + b1)), (float(to + r0), float(to + r1))])
+                    if np.isfinite(to)
+                    else []
+                    for to in other_times
+                ]
+                for i in range(len(ev)):
+                    spans_i = event_spans[i]
+                    for j, spans_o in enumerate(other_spans):
+                        if not spans_o:
+                            continue
+                        ov = total_interval_duration(intersect_intervals(spans_i, spans_o))
+                        if ov > 1e-9:
+                            conflict_rows.append(
+                                {
+                                    "recording_id": self.clock.recording_id,
+                                    "event_id_a": ids[i],
+                                    "event_id_b": other_ids[j],
+                                    "overlap_s": float(ov),
+                                }
+                            )
+                            conflicted_ids.add(ids[i])
+
         overlap_qc = pd.DataFrame(conflict_rows, columns=["recording_id", "event_id_a", "event_id_b", "overlap_s"])
         if conflicted_ids and self.overlap_policy == "error":
             raise ValueError(
@@ -127,6 +161,8 @@ class EventEpochEngine:
         min_bin_valid_s: float = 0.005,
         entity_column: str = "unit_key",
         mask_key_by_entity: Mapping[str, str] | None = None,
+        reject_blanked_early_phasic: bool = False,
+        check_cross_event_names: bool = False,
     ) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
         """Return `(unit_event_df, unit_summary_df, psth_df)` preserving complete 0-Hz grids."""
         for param_nm, param_v in (
@@ -160,6 +196,7 @@ class EventEpochEngine:
             baseline_stop_s=baseline_stop_s,
             response_start_s=response_start_s,
             response_stop_s=response_stop_s,
+            check_cross_event_names=check_cross_event_names,
         )
         base_decl = float(baseline_stop_s - baseline_start_s)
         resp_decl = float(response_stop_s - response_start_s)
@@ -221,12 +258,15 @@ class EventEpochEngine:
                 paired_ok = bool(b_ok and r_ok and b_dur > 0 and r_dur > 0)
                 # Audit whether stimulus-artifact masking completely blanked the early phasic [0, 200 ms] sub-window
                 early_blanked = False
-                if response_stop_s > 0.0 >= response_start_s:
+                if float(response_stop_s) > 0.0 and float(response_start_s) < 0.20:
                     ep_lo = t0 + max(0.0, float(response_start_s))
-                    ep_hi = t0 + min(float(response_stop_s), max(0.0, float(response_start_s)) + 0.20)
+                    ep_hi = t0 + min(float(response_stop_s), 0.20)
                     if ep_hi > ep_lo + 1e-9:
                         ep_dur = total_interval_duration(self.clock.clean_spans(ep_lo, ep_hi, mask_key=mk))
                         early_blanked = bool(r_ok and ep_dur <= 1e-9)
+                if reject_blanked_early_phasic and early_blanked:
+                    r_ok = False
+                    paired_ok = False
 
                 b_cnt = int(np.count_nonzero(mask_times_to_intervals(times, b_spans))) if (b_spans and times.size) else 0
                 r_cnt = int(np.count_nonzero(mask_times_to_intervals(times, r_spans))) if (r_spans and times.size) else 0
@@ -287,6 +327,7 @@ class EventEpochEngine:
                     trial_base_acc.append(b_rate)
 
             valid_t = [r for r in unit_trials if r["included_for_paired_response"]]
+            early_blanked_cnt = int(sum(1 for r in unit_trials if bool(r.get("early_phasic_window_blanked"))))
             b_mean = float(np.mean([r["baseline_rate_hz"] for r in valid_t])) if valid_t else np.nan
             r_mean = float(np.mean([r["response_rate_hz"] for r in valid_t])) if valid_t else np.nan
             d_mean = float(np.mean([r["delta_rate_hz"] for r in valid_t])) if valid_t else np.nan
@@ -299,6 +340,7 @@ class EventEpochEngine:
                     "event_name": target_ev,
                     "n_trials_total": len(unit_trials),
                     "n_trials_valid": len(valid_t),
+                    "early_phasic_blanked_trials": early_blanked_cnt,
                     "baseline_rate_hz": b_mean,
                     "response_rate_hz": r_mean,
                     "delta_rate_hz": d_mean,
@@ -338,11 +380,34 @@ class EventEpochEngine:
                     & (edges[1:] <= baseline_stop_s + 1e-9)
                     & np.isfinite(mean_centered_curve)
                 )
-                base_sd = (
-                    float(np.nanstd(mean_centered_curve[strict_base_bins], ddof=1))
-                    if int(np.count_nonzero(strict_base_bins)) >= 2
-                    else np.nan
-                )
+                n_strict_base = int(np.count_nonzero(strict_base_bins))
+                if n_strict_base >= 2:
+                    bw_arr = np.asarray(edges[1:] - edges[:-1], dtype=float)[strict_base_bins]
+                    vals_b = mean_centered_curve[strict_base_bins]
+                    vals_scale = float(np.max(np.abs(vals_b))) if vals_b.size else 0.0
+                    if bool(np.all(vals_b == vals_b[0])) or float(np.ptp(vals_b)) <= 1.0e-12 * vals_scale:
+                        base_sd = 0.0
+                    else:
+                        w_sum = float(np.sum(bw_arr))
+                        w_sq_sum = float(np.sum(bw_arr * bw_arr))
+                        w_denom = w_sum - (w_sq_sum / w_sum) if w_sum > 0.0 else 0.0
+                        if w_denom > 1e-12:
+                            w_mean = float(np.sum(bw_arr * vals_b) / w_sum)
+                            w_var = float(np.sum(bw_arr * ((vals_b - w_mean) ** 2)) / w_denom)
+                            base_sd = float(np.sqrt(max(0.0, w_var)))
+                        else:
+                            base_sd = float(np.nanstd(vals_b, ddof=1))
+                        if not np.isfinite(base_sd) or base_sd <= 1.0e-12 * vals_scale:
+                            base_sd = 0.0
+                else:
+                    fin_tb = trial_bases[np.isfinite(trial_bases)]
+                    tb_scale = float(np.max(np.abs(fin_tb))) if fin_tb.size else 0.0
+                    if fin_tb.size < 2 or bool(np.all(fin_tb == fin_tb[0])) or float(np.ptp(fin_tb)) <= 1.0e-12 * tb_scale:
+                        base_sd = np.nan
+                    else:
+                        base_sd = float(np.std(fin_tb, ddof=1) / np.sqrt(float(fin_tb.size)))
+                        if not np.isfinite(base_sd) or base_sd <= 1.0e-12 * tb_scale:
+                            base_sd = 0.0
                 for bi, c_sec in enumerate(centers):
                     val = float(mean_curve[bi])
                     centered = float(mean_centered_curve[bi])
@@ -391,7 +456,7 @@ class EventEpochEngine:
         ]
         summary_cols = [
             "recording_id", entity_column, "event_name", "n_trials_total", "n_trials_valid",
-            "baseline_rate_hz", "response_rate_hz", "delta_rate_hz",
+            "early_phasic_blanked_trials", "baseline_rate_hz", "response_rate_hz", "delta_rate_hz",
             "first_trial_delta_rate_hz", "modulation_index",
         ]
         psth_cols = [
@@ -417,19 +482,35 @@ class EventEpochEngine:
         ev = events.loc[
             (events["recording_id"].astype(str).str.strip() == str(self.clock.recording_id).strip())
             & (events["event_name"].astype(str).str.strip() == target_ev)
-        ].sort_values("event_time_s")
+        ].copy()
         if ev.empty:
             raise ValueError(f"Recording {self.clock.recording_id!r} has no events named {target_ev!r}")
+        if "event_time_s" not in ev.columns:
+            raise ValueError(f"Events table for {self.clock.recording_id!r} lacks required 'event_time_s' column.")
+        times_arr = pd.to_numeric(ev["event_time_s"], errors="coerce").to_numpy(dtype=float, na_value=np.nan)
+        if (
+            not np.all(np.isfinite(times_arr))
+            or np.any(times_arr < 0.0)
+            or np.any(times_arr > self.clock.total_duration_s + 1e-6)
+        ):
+            raise ValueError(
+                f"Events for {self.clock.recording_id!r} contain non-finite or out-of-bounds event_time_s "
+                f"(expected finite values in [0, {self.clock.total_duration_s:.2f}]s)."
+            )
+        ev["event_time_s"] = times_arr
+        ev = ev.sort_values("event_time_s", kind="mergesort")
 
         rows: list[dict[str, Any]] = []
         for idx, ev_row in enumerate(ev.itertuples(index=False)):
             t0 = float(ev_row.event_time_s)
             for phase_name, (rel_s, rel_e) in rules.items():
-                if float(rel_e) <= float(rel_s):
-                    raise ValueError(f"Epoch rule {phase_name!r} has stop <= start ({rel_s}, {rel_e})")
-                a_s = t0 + float(rel_s)
-                a_e = t0 + float(rel_e)
-                if a_s < 0.0 or a_e > self.clock.total_duration_s:
+                rs_f = float(rel_s)
+                re_f = float(rel_e)
+                if not (np.isfinite(rs_f) and np.isfinite(re_f)) or re_f <= rs_f:
+                    raise ValueError(f"Epoch rule {phase_name!r} has non-finite or non-increasing bounds ({rel_s}, {rel_e})")
+                a_s = t0 + rs_f
+                a_e = t0 + re_f
+                if not (np.isfinite(a_s) and np.isfinite(a_e)) or a_s < 0.0 or a_e > self.clock.total_duration_s:
                     raise ValueError(
                         f"Onset-relative epoch {phase_name!r} [{a_s:.2f}, {a_e:.2f}]s falls outside "
                         f"[0, {self.clock.total_duration_s:.2f}]s for {self.clock.recording_id!r}; never silently clipped."

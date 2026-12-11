@@ -10,8 +10,10 @@ SpikeInterface-readable continuous format (`intan`, `openephys`, `neuralynx`,
 from __future__ import annotations
 
 from dataclasses import dataclass
+import inspect
 from pathlib import Path
-from typing import Any, Iterator, Mapping
+import re
+from typing import Any, Iterator, Mapping, Sequence
 
 import numpy as np
 
@@ -34,7 +36,7 @@ def detect_file_format(path: Path, explicit_format: str | None = None) -> str:
     if explicit_format and str(explicit_format).strip():
         return str(explicit_format).strip().lower()
     name_l = path.name.lower()
-    if name_l.endswith((".ap.bin", ".lf.bin")) and path.with_suffix(".meta").is_file():
+    if name_l.endswith((".ap.bin", ".lf.bin", ".nidq.bin", ".obx.bin")) and path.with_suffix(".meta").is_file():
         return "spikeglx"
     suf = path.suffix.lower()
     if suf in {".plx", ".pl2"}:
@@ -58,12 +60,40 @@ def detect_file_format(path: Path, explicit_format: str | None = None) -> str:
     if suf in {".h5", ".hdf5"}:
         return "maxwell"
     if path.is_dir():
+        if (path / "structure.oebin").is_file() or any(path.glob("*.continuous")):
+            return "openephys"
+        if any(path.glob("*.meta")) and any(path.glob("*.bin")):
+            return "spikeglx"
+        if any(path.glob("*imec*/*.meta")) and any(path.glob("*imec*/*.bin")):
+            return "spikeglx"
+        if any(path.glob("*obx*/*.meta")) and any(path.glob("*obx*/*.bin")):
+            return "spikeglx"
+        if any(path.glob("*.ncs")):
+            return "neuralynx"
+        if any(path.glob("*.rhd")) or any(path.glob("*.rhs")):
+            return "intan"
         return "openephys"
     return "spikeinterface"
 
 
 def _parse_channel_ids(raw: Any, n_channels: int, prefix: str) -> list[str]:
-    if raw is None or (isinstance(raw, float) and np.isnan(raw)) or not str(raw).strip():
+    if raw is None or type(raw).__name__ in {"NAType", "NaTType"}:
+        return [f"{prefix}{i + 1:02d}" for i in range(n_channels)]
+    if isinstance(raw, (list, tuple)):
+        ids = [
+            str(tok).strip()
+            for tok in raw
+            if tok is not None
+            and type(tok).__name__ not in {"NAType", "NaTType"}
+            and not (isinstance(tok, (float, np.floating)) and np.isnan(float(tok)))
+            and str(tok).strip()
+        ]
+        if not ids:
+            return [f"{prefix}{i + 1:02d}" for i in range(n_channels)]
+        if len(ids) != n_channels:
+            raise ValueError(f"channel_ids length ({len(ids)}) does not match n_channels ({n_channels})")
+        return ids
+    if (isinstance(raw, (float, np.floating)) and np.isnan(float(raw))) or not str(raw).strip():
         return [f"{prefix}{i + 1:02d}" for i in range(n_channels)]
     text = str(raw).replace(";", ",")
     ids = [tok.strip() for tok in text.split(",") if tok.strip()]
@@ -103,11 +133,7 @@ def open_stream_recording(
         if arr.ndim == 1:
             arr = arr[:, None]
         n_ch = int(arr.shape[1])
-        ch_ids = (
-            list(channel_ids)
-            if isinstance(channel_ids, (list, tuple))
-            else _parse_channel_ids(channel_ids, n_ch, prefix)
-        )
+        ch_ids = _parse_channel_ids(channel_ids, n_ch, prefix)
         # Keep memory-mapped backing via NumpyRecording
         rec = si.NumpyRecording([arr], sampling_frequency=float(sampling_rate_hz), channel_ids=ch_ids)
     elif fmt == "binary":
@@ -126,11 +152,7 @@ def open_stream_recording(
                 f"({frame_bytes} bytes = {n_ch_int} channels x {itemsize} bytes/{dtype}); "
                 f"trailing {rem} incomplete byte(s) indicate a truncated or misconfigured binary file."
             )
-        ch_ids = (
-            list(channel_ids)
-            if isinstance(channel_ids, (list, tuple))
-            else _parse_channel_ids(channel_ids, n_ch_int, prefix)
-        )
+        ch_ids = _parse_channel_ids(channel_ids, n_ch_int, prefix)
         rec = se.read_binary(
             file_paths=str(p),
             sampling_frequency=float(sampling_rate_hz),
@@ -139,60 +161,208 @@ def open_stream_recording(
             channel_ids=ch_ids,
         )
     elif fmt == "plexon":
+        sid_str = _meta_stream_id_str(stream_id)
+        sname_str = _meta_id_str(stream_name)
         kwargs: dict[str, Any] = {}
-        if stream_id:
-            kwargs["stream_id"] = str(stream_id)
-        elif stream_name:
-            kwargs["stream_name"] = str(stream_name)
+        if sid_str is not None:
+            kwargs["stream_id"] = sid_str
+        elif sname_str is not None:
+            kwargs["stream_name"] = sname_str
         reader = se.read_plexon2 if p.suffix.lower() == ".pl2" else se.read_plexon
         rec = reader(str(p), **kwargs)
     elif fmt == "nwb":
         reader_nwb = getattr(se, "read_nwb_recording", None) or getattr(se, "read_nwb", None)
         if reader_nwb is None:
             raise ValueError("Installed SpikeInterface version lacks NWB recording reader (`read_nwb_recording`).")
+        sid_str = _meta_stream_id_str(stream_id)
+        sname_str = _meta_id_str(stream_name)
         kwargs = {}
-        if stream_name:
-            kwargs["electrical_series_name"] = str(stream_name)
-        elif stream_id:
-            kwargs["electrical_series_name"] = str(stream_id)
+        series_sel = sname_str if sname_str is not None else (sid_str if sid_str is not None else "")
+        if series_sel:
+            try:
+                sig_params = inspect.signature(reader_nwb).parameters
+            except (TypeError, ValueError):
+                sig_params = {}
+            if "electrical_series_path" in sig_params:
+                kwargs["electrical_series_path"] = series_sel
+            else:
+                kwargs["electrical_series_name"] = series_sel
         rec = reader_nwb(str(p), **kwargs)
     elif fmt == "spikeglx":
         sglx_folder = p.parent if p.is_file() else p
+        sid_str = _meta_stream_id_str(stream_id)
+        sname_str = _meta_id_str(stream_name)
         kwargs = {}
-        if stream_id:
-            kwargs["stream_id"] = str(stream_id)
-        elif stream_name:
-            kwargs["stream_name"] = str(stream_name)
-        elif p.is_file():
-            want_suf = ".lf" if p.name.lower().endswith(".lf.bin") else ".ap"
-            try:
-                stream_names, stream_ids = se.get_neo_streams("spikeglx", str(sglx_folder))
-                matched = [
-                    sid for sid in stream_ids if str(sid).lower().endswith(want_suf)
-                ] or [
-                    sid for sid, sn in zip(stream_ids, stream_names) if want_suf.lstrip(".") in str(sn).lower()
-                ]
-                if matched:
-                    kwargs["stream_id"] = matched[0]
-            except Exception:
-                pass
+        if sid_str is not None:
+            kwargs["stream_id"] = sid_str
+        elif sname_str is not None:
+            kwargs["stream_name"] = sname_str
+        else:
+            stream_names, stream_ids = se.get_neo_streams("spikeglx", str(sglx_folder))
+            if p.is_file():
+                pl = p.name.lower()
+                if pl.endswith(".lf.bin"):
+                    want_suf = ".lf"
+                elif pl.endswith(".nidq.bin"):
+                    want_suf = ".nidq"
+                elif pl.endswith(".obx.bin"):
+                    want_suf = ".obx"
+                else:
+                    want_suf = ".ap"
+                # Preserve explicit probe token (e.g. 'imec1.ap', 'obx0.obx') so multi-probe folders never pick wrong probe!
+                m_probe = re.search(r"(?:^|[._-])((?:imec|obx)\d+)\.(ap|lf|obx)\.bin$", pl)
+                exact_tok = f"{m_probe.group(1)}.{m_probe.group(2)}" if m_probe else None
+                matched_exact = (
+                    [
+                        sid
+                        for sid in stream_ids
+                        if str(sid).lower() == exact_tok or str(sid).lower().endswith(f".{exact_tok}") or str(sid).lower().endswith(exact_tok)
+                    ]
+                    if exact_tok
+                    else []
+                )
+                if matched_exact:
+                    kwargs["stream_id"] = matched_exact[0]
+                else:
+                    matched_suf = [
+                        sid for sid in stream_ids if str(sid).lower().endswith(want_suf)
+                    ] or [
+                        sid for sid, sn in zip(stream_ids, stream_names) if want_suf.lstrip(".") in str(sn).lower()
+                    ]
+                    if len(matched_suf) == 1:
+                        kwargs["stream_id"] = matched_suf[0]
+                    elif len(matched_suf) > 1:
+                        raise ValueError(
+                            f"{p.name}: ambiguous SpikeGLX multi-probe folder ({matched_suf}); "
+                            "specify explicit stream_id (e.g. 'imec1.ap') or point to a probe-qualified filename."
+                        )
+            elif len(stream_ids) > 1:
+                dom_up = stream_domain.upper()
+                if dom_up == "LFP":
+                    lf_streams = [sid for sid in stream_ids if str(sid).lower().endswith(".lf")]
+                    if len(lf_streams) == 1:
+                        kwargs["stream_id"] = lf_streams[0]
+                    elif len(lf_streams) > 1:
+                        raise ValueError(
+                            f"{p.name}: multi-probe SpikeGLX directory has multiple LFP streams ({list(lf_streams)}); "
+                            "specify explicit lfp_stream_id or point lfp_file_path to the desired *.imecX.lf.bin file."
+                        )
+                    else:
+                        ap_streams = [sid for sid in stream_ids if str(sid).lower().endswith(".ap")]
+                        if len(ap_streams) == 1:
+                            kwargs["stream_id"] = ap_streams[0]
+                        else:
+                            raise ValueError(
+                                f"{p.name}: SpikeGLX directory has multiple streams ({list(stream_ids)}) and no unique .lf stream; "
+                                "specify explicit lfp_stream_id."
+                            )
+                else:
+                    ap_streams = [sid for sid in stream_ids if str(sid).lower().endswith(".ap")]
+                    if len(ap_streams) == 1 and dom_up == "WBC":
+                        kwargs["stream_id"] = ap_streams[0]
+                    elif len(ap_streams) > 1:
+                        raise ValueError(
+                            f"{p.name}: multi-probe SpikeGLX directory has multiple streams ({list(stream_ids)}); "
+                            "specify explicit stream_id or point file_path to the desired *.imecX.ap.bin file."
+                        )
         rec = se.read_spikeglx(str(sglx_folder), **kwargs)
+    elif fmt == "neuralynx":
+        nlx_target = p.parent if p.is_file() else p
+        sid_str = _meta_stream_id_str(stream_id)
+        sname_str = _meta_id_str(stream_name)
+        kwargs = {}
+        if sid_str is not None:
+            kwargs["stream_id"] = sid_str
+        elif sname_str is not None:
+            kwargs["stream_name"] = sname_str
+        rec = se.read_neuralynx(str(nlx_target), **kwargs)
+        if p.is_file() and sid_str is None and sname_str is None:
+            raw_cids_nlx = list(rec.get_channel_ids())
+            if len(raw_cids_nlx) > 1:
+                stem_low = p.stem.lower()
+                exact_ch = [c for c in raw_cids_nlx if str(c).lower() == stem_low]
+                if not exact_ch and hasattr(rec, "get_property"):
+                    try:
+                        ch_names_nlx = rec.get_property("channel_name")
+                    except Exception:
+                        ch_names_nlx = None
+                    if ch_names_nlx is not None and len(ch_names_nlx) == len(raw_cids_nlx):
+                        exact_ch = [
+                            cid_raw
+                            for cid_raw, cname in zip(raw_cids_nlx, ch_names_nlx)
+                            if str(cname).strip().lower() == stem_low
+                        ]
+                if exact_ch:
+                    rec = rec.select_channels(exact_ch)
+    elif fmt == "intan":
+        intan_target = p
+        if p.is_dir():
+            hdrs = sorted([*p.glob("*.rhd"), *p.glob("*.rhs")])
+            if len(hdrs) == 1:
+                intan_target = hdrs[0]
+            elif len(hdrs) > 1:
+                raise ValueError(
+                    f"{p.name}: Intan folder contains multiple header files ({[h.name for h in hdrs[:5]]}); "
+                    "point file_path to the specific .rhd/.rhs file."
+                )
+            else:
+                raise ValueError(f"{p.name}: Intan folder contains no .rhd/.rhs header file.")
+        sid_str = _meta_stream_id_str(stream_id)
+        sname_str = _meta_id_str(stream_name)
+        kwargs = {}
+        if sid_str is not None:
+            kwargs["stream_id"] = sid_str
+        elif sname_str is not None:
+            kwargs["stream_name"] = sname_str
+        rec = se.read_intan(str(intan_target), **kwargs)
     else:
+        if fmt == "spikeinterface":
+            raise ValueError(
+                f"{p.name}: unrecognized or unsupported recording format (extension {p.suffix!r}). "
+                "Pass an explicit file_format supported by SpikeInterface or convert to a supported format."
+            )
         reader_fn = getattr(se, f"read_{fmt}", None)
         if reader_fn is None:
             raise ValueError(f"Unsupported SpikeInterface reader format: {fmt!r}")
+        sid_str = _meta_stream_id_str(stream_id)
+        sname_str = _meta_id_str(stream_name)
         kwargs = {}
-        if stream_id:
-            kwargs["stream_id"] = str(stream_id)
-        if stream_name:
-            kwargs["stream_name"] = str(stream_name)
+        if sid_str is not None:
+            kwargs["stream_id"] = sid_str
+        elif sname_str is not None:
+            kwargs["stream_name"] = sname_str
         rec = reader_fn(str(p), **kwargs)
 
-    if gain_to_uV is not None and np.isfinite(float(gain_to_uV)):
-        rec.set_channel_gains(float(gain_to_uV))
-        rec.set_channel_offsets(0.0)
+    if gain_to_uV is not None:
+        g_val = float(gain_to_uV)
+        if not np.isfinite(g_val) or g_val <= 0.0:
+            raise ValueError(f"gain_to_uV must be finite and strictly positive; got {gain_to_uV!r}")
+        rec.set_channel_gains(g_val)
+        if not hasattr(rec, "get_channel_offsets") or rec.get_channel_offsets() is None:
+            rec.set_channel_offsets(0.0)
+    if fmt == "openephys":
+        _calibrate_openephys_sync_sampling_rate(rec, p)
     _validate_recording_timeline(rec, p, fmt)
+    raw_cids = list(rec.get_channel_ids())
+    if raw_cids and any(not isinstance(c, str) for c in raw_cids) and hasattr(rec, "rename_channels"):
+        rec = rec.rename_channels([str(c) for c in raw_cids])
     return rec
+
+
+def _unwrap_neo_reader(rec: Any) -> tuple[Any, Any]:
+    """Walk SpikeInterface preprocessor parent chain to locate underlying `(base_rec, neo_reader)`."""
+    cur = rec
+    seen: set[int] = set()
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        nr = getattr(cur, "neo_reader", None)
+        if nr is not None:
+            return cur, nr
+        nxt = getattr(cur, "_parent", None)
+        if nxt is None:
+            nxt = getattr(cur, "parent_recording", None)
+        cur = nxt
+    return rec, None
 
 
 def _validate_recording_timeline(rec: Any, path: Path, fmt: str) -> None:
@@ -264,7 +434,7 @@ def _validate_recording_timeline(rec: Any, path: Path, fmt: str) -> None:
     # Neo's PlexonRawIO concatenates type-5 continuous data blocks into a single segment even when
     # acquisition paused mid-file, flattening gaps and shifting all post-gap samples earlier.
     if str(fmt).lower() == "plexon" and path.suffix.lower() == ".plx":
-        neo_reader = getattr(rec, "neo_reader", None)
+        _, neo_reader = _unwrap_neo_reader(rec)
         data_blocks = getattr(neo_reader, "_data_blocks", None) if neo_reader is not None else None
         if isinstance(data_blocks, dict) and 5 in data_blocks:
             tick_hz = float(
@@ -345,11 +515,11 @@ def _validate_recording_timeline(rec: Any, path: Path, fmt: str) -> None:
     # 4. Open Ephys single-segment internal timestamp/sample-number discontinuity guard
     # SpikeInterface OpenEphysBinaryRecordingExtractor defaults to `load_sync_timestamps=False`
     # and assumes linear timestamps, silently flattening jumps in timestamps.npy / sample_numbers.npy!
-    neo_reader_oe = getattr(rec, "neo_reader", None)
+    base_rec_oe, neo_reader_oe = _unwrap_neo_reader(rec)
     if str(fmt).lower() == "openephys" or (
         neo_reader_oe is not None and "openephys" in type(neo_reader_oe).__name__.lower()
     ):
-        _validate_openephys_single_segment_timestamps(rec, neo_reader_oe, path, sf)
+        _validate_openephys_single_segment_timestamps(base_rec_oe, neo_reader_oe, path, sf)
 
 
 def _check_1d_timestamp_array_continuity(
@@ -439,6 +609,210 @@ def _check_1d_timestamp_array_continuity(
             )
 
 
+def _resolve_neo_active_stream_tokens(rec: Any, neo_reader: Any) -> tuple[set[str], set[str], int | None, int]:
+    """Resolve active Neo stream's `(names, ids, stream_index, n_header_streams)` cleanly across multi-probe readers."""
+    names: set[str] = set()
+    ids: set[str] = set()
+    raw_sname = getattr(rec, "stream_name", None)
+    raw_sid = getattr(rec, "stream_id", None)
+    raw_sidx = getattr(rec, "stream_index", None)
+    if raw_sname is not None and str(raw_sname).strip():
+        names.add(str(raw_sname).strip())
+    if raw_sid is not None and str(raw_sid).strip():
+        ids.add(str(raw_sid).strip())
+
+    resolved_idx: int | None = None
+    if raw_sidx is not None:
+        try:
+            idx_v = int(raw_sidx)
+            if idx_v >= 0:
+                resolved_idx = idx_v
+        except (TypeError, ValueError):
+            resolved_idx = None
+
+    n_hdr = 0
+    hdr = getattr(neo_reader, "header", None)
+    sig_hdr = hdr.get("signal_streams") if isinstance(hdr, dict) else None
+    if sig_hdr is not None and len(sig_hdr) > 0:
+        n_hdr = int(len(sig_hdr))
+        matched_row = None
+        if resolved_idx is not None and 0 <= resolved_idx < n_hdr:
+            matched_row = sig_hdr[resolved_idx]
+        else:
+            for pos_i, entry in enumerate(sig_hdr):
+                try:
+                    e_id = str(entry["id"]).strip()
+                    e_nm = str(entry["name"]).strip()
+                except Exception:
+                    continue
+                if (raw_sid is not None and str(raw_sid).strip() == e_id) or (
+                    raw_sname is not None and str(raw_sname).strip() == e_nm
+                ):
+                    matched_row = entry
+                    resolved_idx = pos_i
+                    break
+            if matched_row is None and raw_sid is not None:
+                sid_s = str(raw_sid).strip()
+                if sid_s.isdigit() and 0 <= int(sid_s) < n_hdr:
+                    resolved_idx = int(sid_s)
+                    matched_row = sig_hdr[resolved_idx]
+        if matched_row is not None:
+            try:
+                m_nm = str(matched_row["name"]).strip()
+                if m_nm:
+                    names.add(m_nm)
+            except Exception:
+                pass
+            try:
+                m_id = str(matched_row["id"]).strip()
+                if m_id:
+                    ids.add(m_id)
+            except Exception:
+                pass
+    elif resolved_idx is None and raw_sid is not None:
+        sid_s = str(raw_sid).strip()
+        if sid_s.isdigit():
+            resolved_idx = int(sid_s)
+    return names, ids, resolved_idx, n_hdr
+
+
+def _match_openephys_stream_dirs(rec: Any, neo_reader: Any) -> list[Path]:
+    """Match the active Open Ephys Binary stream directory cleanly even when AP + LFP or multi-probe streams coexist."""
+    sig_streams = getattr(neo_reader, "_sig_streams", None)
+    if not isinstance(sig_streams, dict) or not sig_streams:
+        return []
+    block_idx = int(getattr(rec, "block_index", 0) or 0)
+    seg_map = (sig_streams.get(block_idx) or {}).get(0) or {}
+    if not seg_map:
+        return []
+
+    target_names, target_ids, resolved_idx, n_hdr = _resolve_neo_active_stream_tokens(rec, neo_reader)
+    try:
+        n_frames = int(rec.get_num_frames(segment_index=0))
+    except Exception:
+        n_frames = -1
+    try:
+        sf_rec = float(rec.get_sampling_frequency())
+    except Exception:
+        sf_rec = float("nan")
+
+    matched_dirs: list[Path] = []
+    for s_idx, info in seg_map.items():
+        if not isinstance(info, dict):
+            continue
+        s_name = info.get("stream_name")
+        raw_fn = info.get("raw_filename")
+        if not raw_fn:
+            continue
+        s_name_s = str(s_name).strip() if s_name is not None else ""
+        s_idx_s = str(s_idx).strip()
+        if (
+            (target_names and (s_name_s in target_names or s_idx_s in target_names))
+            or (target_ids and (s_idx_s in target_ids or s_name_s in target_ids))
+            or len(seg_map) == 1
+        ):
+            matched_dirs.append(Path(str(raw_fn)).parent)
+
+    if not matched_dirs and resolved_idx is not None:
+        seg_vals = list(seg_map.values())
+        if 0 <= resolved_idx < len(seg_vals) and (n_hdr == 0 or len(seg_vals) == n_hdr):
+            cand_info = seg_vals[resolved_idx]
+            if isinstance(cand_info, dict) and cand_info.get("raw_filename"):
+                matched_dirs.append(Path(str(cand_info["raw_filename"])).parent)
+
+    if not matched_dirs:
+        stream_folders_attr = getattr(rec, "_stream_folders", None)
+        if isinstance(stream_folders_attr, (list, tuple)):
+            for sf_p in stream_folders_attr:
+                cand_sf = Path(str(sf_p))
+                if cand_sf.is_dir():
+                    matched_dirs.append(cand_sf)
+    if not matched_dirs:
+        # NeoBaseRecordingExtractor often exposes integer stream_id="0" while seg_map keys are stream names:
+        # disambiguate strictly by matching frame length & sampling rate so LFP is never checked against AP!
+        for info in seg_map.values():
+            if not isinstance(info, dict) or not info.get("raw_filename"):
+                continue
+            cdir = Path(str(info["raw_filename"])).parent
+            info_sf = info.get("sample_rate") if info.get("sample_rate") is not None else info.get("sampling_rate")
+            if info_sf is not None and np.isfinite(sf_rec) and abs(float(info_sf) - sf_rec) > max(1.0, 0.01 * sf_rec):
+                continue
+            if n_frames > 0:
+                len_ok = True
+                for probe_fn in ("sample_numbers.npy", "timestamps.npy", "synchronized_timestamps.npy"):
+                    fp = cdir / probe_fn
+                    if fp.is_file():
+                        arr = np.load(fp, mmap_mode="r")
+                        if arr.ndim == 1 and int(arr.shape[0]) != n_frames:
+                            len_ok = False
+                        break
+                if not len_ok:
+                    continue
+            matched_dirs.append(cdir)
+    if not matched_dirs and len(seg_map) == 1:
+        only_info = next(iter(seg_map.values()))
+        if isinstance(only_info, dict) and only_info.get("raw_filename"):
+            matched_dirs.append(Path(str(only_info["raw_filename"])).parent)
+    return matched_dirs
+
+
+def _calibrate_openephys_sync_sampling_rate(rec: Any, path: Path) -> None:
+    """Calibrate nominal Open Ephys sampling rate to linear <=100 ppm hardware-sync quartz clock when gap-free."""
+    base_rec, neo_reader = _unwrap_neo_reader(rec)
+    if neo_reader is None:
+        return
+    try:
+        if int(rec.get_num_segments()) != 1:
+            return
+        n_frames = int(rec.get_num_frames(segment_index=0))
+        sf_nom = float(rec.get_sampling_frequency())
+    except Exception:
+        return
+    if n_frames < 2 or not (np.isfinite(sf_nom) and sf_nom > 0.0):
+        return
+    for cdir in _match_openephys_stream_dirs(base_rec, neo_reader):
+        for fname in ("synchronized_timestamps.npy", "timestamps.npy"):
+            fp = cdir / fname
+            if not fp.is_file():
+                continue
+            arr = np.load(fp, mmap_mode="r")
+            if arr.ndim != 1 or int(arr.shape[0]) != n_frames or np.issubdtype(arr.dtype, np.integer):
+                continue
+            t0 = float(arr[0])
+            t1 = float(arr[n_frames - 1])
+            if not (np.isfinite(t0) and np.isfinite(t1) and t1 > t0):
+                continue
+            dt_emp = (t1 - t0) / float(n_frames - 1)
+            sf_emp = 1.0 / dt_emp
+            rel_ppm = abs(sf_emp - sf_nom) / sf_nom
+            if 0.0 < rel_ppm <= 1.0e-4:
+                # Verify strict linearity (zero gaps, zero non-linear mid-recording drift) at calibrated rate
+                try:
+                    _check_1d_timestamp_array_continuity(
+                        arr,
+                        sf=sf_emp,
+                        expected_frames=n_frames,
+                        label=fname,
+                        path=path,
+                    )
+                except ValueError:
+                    return
+                cur_layer = rec
+                seen_l: set[int] = set()
+                while cur_layer is not None and id(cur_layer) not in seen_l:
+                    seen_l.add(id(cur_layer))
+                    if hasattr(cur_layer, "_sampling_frequency"):
+                        cur_layer._sampling_frequency = float(sf_emp)
+                    for seg_obj in getattr(cur_layer, "_recording_segments", ()) or ():
+                        if hasattr(seg_obj, "sampling_frequency"):
+                            seg_obj.sampling_frequency = float(sf_emp)
+                    cur_layer = getattr(cur_layer, "_parent", None) or getattr(cur_layer, "parent_recording", None)
+                return
+            # First valid floating-point clock (synchronized_timestamps.npy if present) is authoritative;
+            # never fall through to unsynchronized timestamps.npy when rel_ppm == 0.0 or > 100 ppm!
+            return
+
+
 def _validate_openephys_single_segment_timestamps(
     rec: Any,
     neo_reader: Any,
@@ -478,34 +852,9 @@ def _validate_openephys_single_segment_timestamps(
                     )
 
     # Binary OpenEphysBinaryRawIO (`structure.oebin` + `continuous/<stream>/continuous.dat`)
-    sig_streams = getattr(neo_reader, "_sig_streams", None)
-    if not isinstance(sig_streams, dict) or not sig_streams:
-        return
-    block_idx = int(getattr(rec, "block_index", 0) or 0)
-    seg_map = (sig_streams.get(block_idx) or {}).get(0) or {}
-    if not seg_map:
-        return
-
-    target_stream_name = getattr(rec, "stream_name", None)
-    target_stream_id = getattr(rec, "stream_id", None)
-    matched_dirs: list[Path] = []
-    for s_idx, info in seg_map.items():
-        if not isinstance(info, dict):
-            continue
-        s_name = info.get("stream_name")
-        raw_fn = info.get("raw_filename")
-        if not raw_fn:
-            continue
-        if (
-            (target_stream_name is not None and str(s_name) == str(target_stream_name))
-            or (target_stream_id is not None and str(s_idx) == str(target_stream_id))
-            or len(seg_map) == 1
-        ):
-            matched_dirs.append(Path(str(raw_fn)).parent)
+    matched_dirs = _match_openephys_stream_dirs(rec, neo_reader)
     if not matched_dirs:
-        for info in seg_map.values():
-            if isinstance(info, dict) and info.get("raw_filename"):
-                matched_dirs.append(Path(str(info["raw_filename"])).parent)
+        return
 
     n_frames = int(rec.get_num_frames(segment_index=0))
     checked_dirs: set[Path] = set()
@@ -514,18 +863,41 @@ def _validate_openephys_single_segment_timestamps(
         if cdir_res in checked_dirs or not cdir_res.is_dir():
             continue
         checked_dirs.add(cdir_res)
-        for fname in ("sample_numbers.npy", "timestamps.npy", "synchronized_timestamps.npy"):
-            fp = cdir_res / fname
-            if not fp.is_file():
-                continue
-            arr = np.load(fp, mmap_mode="r")
+        # Always validate integer sample ticks (`sample_numbers.npy` or legacy integer `timestamps.npy`),
+        # and among float timestamp arrays validate ONLY the authoritative active clock
+        # (`synchronized_timestamps.npy` when present and floating-point, else `timestamps.npy`) against `sf`!
+        fp_sn = cdir_res / "sample_numbers.npy"
+        if fp_sn.is_file():
             _check_1d_timestamp_array_continuity(
-                arr,
+                np.load(fp_sn, mmap_mode="r"),
                 sf=sf,
                 expected_frames=n_frames,
-                label=fname,
+                label="sample_numbers.npy",
                 path=path,
             )
+        fp_sync = cdir_res / "synchronized_timestamps.npy"
+        fp_ts = cdir_res / "timestamps.npy"
+        has_float_sync = False
+        if fp_sync.is_file():
+            arr_sync = np.load(fp_sync, mmap_mode="r")
+            has_float_sync = not np.issubdtype(arr_sync.dtype, np.integer)
+            _check_1d_timestamp_array_continuity(
+                arr_sync,
+                sf=sf,
+                expected_frames=n_frames,
+                label="synchronized_timestamps.npy",
+                path=path,
+            )
+        if fp_ts.is_file():
+            arr_ts = np.load(fp_ts, mmap_mode="r")
+            if np.issubdtype(arr_ts.dtype, np.integer) or not has_float_sync:
+                _check_1d_timestamp_array_continuity(
+                    arr_ts,
+                    sf=sf,
+                    expected_frames=n_frames,
+                    label="timestamps.npy",
+                    path=path,
+                )
 
 
 def get_recording_start_time_s(rec: Any) -> float:
@@ -537,34 +909,18 @@ def get_recording_start_time_s(rec: Any) -> float:
     2. Explicit SpikeInterface segment `time_vector[0]` or `t_start`.
     3. Open Ephys `info['t_start']` or Neo `get_signal_t_start`.
     """
-    neo_reader = getattr(rec, "neo_reader", None)
+    base_rec, neo_reader = _unwrap_neo_reader(rec)
     if neo_reader is not None:
         # 1. Open Ephys binary synchronized_timestamps.npy / float timestamps.npy ALWAYS win over local t_start=0
-        sig_streams = getattr(neo_reader, "_sig_streams", None)
-        if isinstance(sig_streams, dict) and sig_streams:
-            block_idx = int(getattr(rec, "block_index", 0) or 0)
-            seg_map = (sig_streams.get(block_idx) or {}).get(0) or {}
-            target_sname = getattr(rec, "stream_name", None)
-            target_sid = getattr(rec, "stream_id", None)
-            for s_idx, info in seg_map.items():
-                if not isinstance(info, dict):
-                    continue
-                if (
-                    (target_sname is not None and str(info.get("stream_name")) == str(target_sname))
-                    or (target_sid is not None and str(s_idx) == str(target_sid))
-                    or len(seg_map) == 1
-                ):
-                    raw_fn = info.get("raw_filename")
-                    if raw_fn:
-                        cdir = Path(str(raw_fn)).parent
-                        for fname in ("synchronized_timestamps.npy", "timestamps.npy"):
-                            fp = cdir / fname
-                            if fp.is_file():
-                                arr = np.load(fp, mmap_mode="r")
-                                if arr.ndim >= 1 and arr.shape[0] > 0 and not np.issubdtype(arr.dtype, np.integer):
-                                    v0 = float(arr[0])
-                                    if np.isfinite(v0):
-                                        return v0
+        for cdir in _match_openephys_stream_dirs(base_rec, neo_reader):
+            for fname in ("synchronized_timestamps.npy", "timestamps.npy"):
+                fp = cdir / fname
+                if fp.is_file():
+                    arr = np.load(fp, mmap_mode="r")
+                    if arr.ndim >= 1 and arr.shape[0] > 0 and not np.issubdtype(arr.dtype, np.integer):
+                        v0 = float(arr[0])
+                        if np.isfinite(v0):
+                            return v0
 
     # 2. Explicit SpikeInterface segment time_vector[0] or t_start (supports SI 0.101-0.106+)
     segs = getattr(rec, "segments", None) or getattr(rec, "_recording_segments", None)
@@ -585,26 +941,34 @@ def get_recording_start_time_s(rec: Any) -> float:
 
     # 3. Fallback to Neo info["t_start"] / get_signal_t_start
     if neo_reader is not None:
+        t_names, t_ids, r_idx, n_hdr_t = _resolve_neo_active_stream_tokens(base_rec, neo_reader)
         sig_streams = getattr(neo_reader, "_sig_streams", None)
         if isinstance(sig_streams, dict) and sig_streams:
-            block_idx = int(getattr(rec, "block_index", 0) or 0)
+            block_idx = int(getattr(base_rec, "block_index", 0) or 0)
             seg_map = (sig_streams.get(block_idx) or {}).get(0) or {}
-            target_sname = getattr(rec, "stream_name", None)
-            target_sid = getattr(rec, "stream_id", None)
             for s_idx, info in seg_map.items():
                 if not isinstance(info, dict):
                     continue
+                s_nm_i = str(info.get("stream_name") or "").strip()
+                s_idx_i = str(s_idx).strip()
                 if (
-                    (target_sname is not None and str(info.get("stream_name")) == str(target_sname))
-                    or (target_sid is not None and str(s_idx) == str(target_sid))
+                    (t_names and (s_nm_i in t_names or s_idx_i in t_names))
+                    or (t_ids and (s_idx_i in t_ids or s_nm_i in t_ids))
                     or len(seg_map) == 1
                 ):
                     if info.get("t_start") is not None and np.isfinite(float(info["t_start"])):
                         return float(info["t_start"])
+            if r_idx is not None:
+                seg_vals_t = list(seg_map.values())
+                if 0 <= r_idx < len(seg_vals_t) and (n_hdr_t == 0 or len(seg_vals_t) == n_hdr_t):
+                    info_pos = seg_vals_t[r_idx]
+                    if isinstance(info_pos, dict) and info_pos.get("t_start") is not None and np.isfinite(float(info_pos["t_start"])):
+                        return float(info_pos["t_start"])
         if hasattr(neo_reader, "get_signal_t_start"):
             try:
-                block_idx = int(getattr(rec, "block_index", 0) or 0)
-                stream_idx = int(getattr(rec, "stream_index", 0) or 0)
+                block_idx = int(getattr(base_rec, "block_index", 0) or 0)
+                raw_sidx = getattr(base_rec, "stream_index", None)
+                stream_idx = int(r_idx) if r_idx is not None else int(raw_sidx or 0)
                 v0 = float(neo_reader.get_signal_t_start(block_idx, 0, stream_index=stream_idx))
                 if np.isfinite(v0):
                     return v0
@@ -620,37 +984,132 @@ def get_recording_start_time_s(rec: Any) -> float:
     return 0.0
 
 
+def _pick_meta(meta: Mapping[str, Any], *keys: str) -> Any:
+    """Return first non-missing, non-blank metadata value while preserving integer 0."""
+    for k in keys:
+        if k not in meta:
+            continue
+        v = meta.get(k)
+        if v is None:
+            continue
+        if isinstance(v, (float, np.floating)):
+            if not np.isfinite(float(v)):
+                continue
+            return v
+        if isinstance(v, (int, np.integer)) and not isinstance(v, bool):
+            return v
+        try:
+            # Handle pandas.NA / NaT without requiring a top-level pandas import
+            if v is not v or str(v).strip() in {"", "<NA>", "NaT", "nan", "NaN", "None"}:
+                continue
+        except Exception:
+            continue
+        return v
+    return None
+
+
+def _meta_id_str(v: Any) -> str | None:
+    if v is None or type(v).__name__ in {"NAType", "NaTType"}:
+        return None
+    if isinstance(v, (int, np.integer)) and not isinstance(v, bool):
+        return str(int(v))
+    if isinstance(v, (float, np.floating)):
+        fv = float(v)
+        if not np.isfinite(fv):
+            return None
+        return str(int(fv)) if fv.is_integer() else str(fv)
+    s = str(v).strip()
+    return s if s else None
+
+
+def _meta_stream_id_str(v: Any) -> str | None:
+    s = _meta_id_str(v)
+    if s is None:
+        return None
+    if s.endswith(".0") and s[:-2].lstrip("-").isdigit():
+        return s[:-2]
+    return s
+
+
 def inspect_recording(
     file_path: str | Path,
     *,
     recording_id: str | None = None,
     stream_domain: str = "WBC",
     metadata_row: Mapping[str, Any] | None = None,
+    base_dir: str | Path | None = None,
 ) -> StreamInfo:
     """Inspect a recording lazily (zero full-array copy) and return dimensions & cache estimate."""
-    p = Path(file_path).expanduser().resolve()
+    raw_fp = Path(file_path).expanduser()
+    if not raw_fp.is_absolute() and base_dir is not None:
+        p = (Path(base_dir).expanduser().resolve() / raw_fp).resolve()
+    else:
+        p = raw_fp.resolve()
     meta = dict(metadata_row or {})
     dom = stream_domain.upper()
     pref = "wbc" if dom == "WBC" else "lfp"
 
-    fmt = meta.get(f"{pref}_file_format") or meta.get("file_format")
-    fs = meta.get(f"{pref}_sampling_rate_hz") or meta.get("sampling_rate_hz") or meta.get("fs")
-    dtype = meta.get(f"{pref}_dtype") or meta.get("dtype")
-    n_ch = meta.get(f"{pref}_num_channels") or meta.get("num_channels")
-    ch_ids = meta.get(f"{pref}_channel_ids") or meta.get("channel_ids")
-    sid = meta.get(f"{pref}_stream_id") or meta.get("stream_id")
-    sname = meta.get(f"{pref}_stream_name") or meta.get("stream_name")
+    def _resolve_meta_path(raw_v: Any) -> Path | None:
+        if raw_v is None:
+            return None
+        cand = Path(str(raw_v)).expanduser()
+        if not cand.is_absolute() and base_dir is not None:
+            return (Path(base_dir).expanduser().resolve() / cand).resolve()
+        return cand.resolve()
+
+    # Isolate independent LFP files / separate LFP streams from unprefixed WBC metadata columns!
+    wbc_ref_raw = _pick_meta(meta, "wbc_file_path", "file_path")
+    lfp_ref_raw = _pick_meta(meta, "lfp_file_path")
+    wbc_ref_path = _resolve_meta_path(wbc_ref_raw)
+    lfp_ref_path = _resolve_meta_path(lfp_ref_raw)
+    wbc_rel_same_name = bool(
+        base_dir is None
+        and lfp_ref_raw is None
+        and wbc_ref_raw is not None
+        and not Path(str(wbc_ref_raw)).expanduser().is_absolute()
+        and Path(str(wbc_ref_raw)).name == p.name
+    )
+    has_distinct_lfp_file = bool(
+        dom == "LFP"
+        and (
+            (lfp_ref_path is not None and (wbc_ref_path is None or lfp_ref_path != wbc_ref_path))
+            or (wbc_ref_path is not None and p != wbc_ref_path and not wbc_rel_same_name)
+        )
+    )
+    has_sep_lfp_stream = bool(
+        dom == "LFP"
+        and (has_distinct_lfp_file or _pick_meta(meta, "lfp_stream_id", "lfp_stream_name") is not None)
+    )
+    if has_sep_lfp_stream:
+        fmt = _pick_meta(meta, "lfp_file_format") if has_distinct_lfp_file else _pick_meta(meta, "lfp_file_format", "file_format")
+        fs = _pick_meta(meta, "lfp_sampling_rate_hz")
+        dtype = _pick_meta(meta, "lfp_dtype")
+        n_ch = _pick_meta(meta, "lfp_num_channels", "lfp_n_channels")
+        ch_ids = _pick_meta(meta, "lfp_channel_ids")
+        sid = _pick_meta(meta, "lfp_stream_id")
+        sname = _pick_meta(meta, "lfp_stream_name")
+        gain = _pick_meta(meta, "lfp_gain_to_uV")
+    else:
+        fmt = _pick_meta(meta, f"{pref}_file_format", "file_format")
+        fs = _pick_meta(meta, f"{pref}_sampling_rate_hz", "sampling_rate_hz", "fs")
+        dtype = _pick_meta(meta, f"{pref}_dtype", "dtype")
+        n_ch = _pick_meta(meta, f"{pref}_num_channels", f"{pref}_n_channels", "num_channels", "n_channels")
+        ch_ids = _pick_meta(meta, f"{pref}_channel_ids", "channel_ids")
+        sid = _pick_meta(meta, f"{pref}_stream_id", "stream_id")
+        sname = _pick_meta(meta, f"{pref}_stream_name", "stream_name")
+        gain = _pick_meta(meta, f"{pref}_gain_to_uV", "gain_to_uV")
 
     rec = open_stream_recording(
         p,
         stream_domain=dom,
-        file_format=str(fmt) if fmt is not None and str(fmt).strip() else None,
-        sampling_rate_hz=float(fs) if fs is not None and str(fs).strip() != "" else None,
-        dtype=str(dtype) if dtype is not None and str(dtype).strip() else None,
-        num_channels=int(float(n_ch)) if n_ch is not None and str(n_ch).strip() != "" else None,
-        channel_ids=str(ch_ids) if ch_ids is not None and str(ch_ids).strip() else None,
-        stream_id=str(sid) if sid is not None and str(sid).strip() else None,
-        stream_name=str(sname) if sname is not None and str(sname).strip() else None,
+        file_format=_meta_id_str(fmt),
+        sampling_rate_hz=float(fs) if fs is not None else None,
+        dtype=_meta_id_str(dtype),
+        num_channels=int(float(n_ch)) if n_ch is not None else None,
+        channel_ids=list(ch_ids) if isinstance(ch_ids, (list, tuple)) else _meta_id_str(ch_ids),
+        stream_id=_meta_stream_id_str(sid),
+        stream_name=_meta_id_str(sname),
+        gain_to_uV=float(gain) if gain is not None else None,
     )
     sf = float(rec.get_sampling_frequency())
     n_frames = int(rec.get_num_frames(segment_index=0))
@@ -659,7 +1118,7 @@ def inspect_recording(
     return StreamInfo(
         recording_id=str(recording_id or p.stem),
         file_path=str(p),
-        file_format=detect_file_format(p, str(fmt) if fmt else None),
+        file_format=detect_file_format(p, _meta_id_str(fmt)),
         stream_domain=dom,
         sampling_rate_hz=sf,
         n_channels=len(ids),
@@ -670,47 +1129,87 @@ def inspect_recording(
     )
 
 
+def _resolve_native_channel_ids(recording: Any, channel_ids: Sequence[Any] | None) -> list[Any] | None:
+    if channel_ids is None:
+        return None
+    req = list(channel_ids)
+    if not req:
+        return req
+    native_ids = list(recording.get_channel_ids())
+    if not native_ids:
+        return req
+    native_set = set(native_ids)
+    if all(c in native_set for c in req):
+        return req
+    str_to_native = {str(c): c for c in native_ids}
+    resolved: list[Any] = []
+    missing: list[Any] = []
+    for c in req:
+        if c in native_set:
+            resolved.append(c)
+        elif str(c) in str_to_native:
+            resolved.append(str_to_native[str(c)])
+        else:
+            missing.append(c)
+    if missing:
+        raise ValueError(f"Unknown channel_ids {missing[:8]} not found in recording (available: {native_ids[:8]})")
+    return resolved
+
+
 def get_traces_in_uV(
     recording: Any,
     *,
     segment_index: int = 0,
     start_frame: int | None = None,
     end_frame: int | None = None,
-    channel_ids: list[str] | None = None,
+    channel_ids: Sequence[Any] | None = None,
 ) -> np.ndarray:
-    """Version-safe scaled trace reader (`return_in_uV` on SI >=0.103, fallback `return_scaled`)."""
+    """Version-safe scaled trace reader (`return_in_uV` on SI >=0.103, fallback `return_scaled` / unscaled)."""
     kwargs: dict[str, Any] = {"segment_index": segment_index}
     if start_frame is not None:
         kwargs["start_frame"] = start_frame
     if end_frame is not None:
         kwargs["end_frame"] = end_frame
-    if channel_ids is not None:
-        kwargs["channel_ids"] = channel_ids
+    native_cids = _resolve_native_channel_ids(recording, channel_ids)
+    if native_cids is not None:
+        kwargs["channel_ids"] = native_cids
+    has_scaleable_fn = getattr(recording, "has_scaleable_traces", None)
+    if callable(has_scaleable_fn) and not bool(has_scaleable_fn()):
+        return recording.get_traces(**kwargs)
     try:
         return recording.get_traces(return_in_uV=True, **kwargs)
     except TypeError:
-        return recording.get_traces(return_scaled=True, **kwargs)
+        try:
+            return recording.get_traces(return_scaled=True, **kwargs)
+        except ValueError:
+            return recording.get_traces(**kwargs)
+    except ValueError as exc:
+        msg = str(exc).lower()
+        if "gain" in msg or "scale" in msg or "return_in_uv" in msg or "return_scaled" in msg:
+            return recording.get_traces(**kwargs)
+        raise
 
 
 def iter_recording_chunks(
     recording: Any,
     *,
     chunk_duration_sec: float = 10.0,
-    channel_ids: list[str] | None = None,
+    channel_ids: Sequence[Any] | None = None,
     return_scaled: bool = True,
 ) -> Iterator[tuple[int, int, np.ndarray]]:
     """Yield `(start_frame, end_frame, traces_float32)` lazily across segment 0."""
     sf = float(recording.get_sampling_frequency())
     n_frames = int(recording.get_num_frames(segment_index=0))
     step = max(1, int(round(float(chunk_duration_sec) * sf)))
+    native_cids = _resolve_native_channel_ids(recording, channel_ids)
     for start in range(0, n_frames, step):
         stop = min(n_frames, start + step)
         if return_scaled:
             traces = get_traces_in_uV(
-                recording, segment_index=0, start_frame=start, end_frame=stop, channel_ids=channel_ids
+                recording, segment_index=0, start_frame=start, end_frame=stop, channel_ids=native_cids
             )
         else:
             traces = recording.get_traces(
-                segment_index=0, start_frame=start, end_frame=stop, channel_ids=channel_ids
+                segment_index=0, start_frame=start, end_frame=stop, channel_ids=native_cids
             )
         yield start, stop, np.asarray(traces, dtype=np.float32)
