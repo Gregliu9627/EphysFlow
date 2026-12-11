@@ -1510,7 +1510,7 @@ def test_r4_downstream_cli_audit_fixes(tmp_path: Path) -> None:
     raw_i16.tofile(lf_bin)
     lf_meta.write_text(
         "fileName=rec_g0_t0.imec0.lf.bin\nfirstSample=0\nsnsApLfSy=0,2,0\nimSampRate=2500.0\nnSavedChans=2\nfileSizeBytes=1000\n"
-        "imAiRangeMax=0.6\nimMaxInt=8192\ntypeThis=imec\nimDatPrb_type=21\n~snsChanMap=(2,0,0)(LF0;0:0)(LF1;1:1)\n",
+        "imAiRangeMax=0.6\nimMaxInt=8192\ntypeThis=imec\nimDatPrb_type=21\nimDatPrb_pn=NP2000\n~snsChanMap=(2,0,0)(LF0;0:0)(LF1;1:1)\n",
         encoding="utf-8",
     )
     row_lf = {"recording_id": "R_LF", "lfp_file_path": str(lf_bin), "lfp_sampling_rate_hz": ""}
