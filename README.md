@@ -1,6 +1,6 @@
 # EphysFlow
 
-**Version 2.0.2** · MIT License · PyPI: [`ephysflow`](https://pypi.org/project/ephysflow/) · Companion AI Skill: [`EphysFlow-Agent`](https://github.com/Gregliu9627/EphysFlow-Agent)
+**Version 2.0.3** · MIT License · PyPI: [`ephysflow`](https://pypi.org/project/ephysflow/) · Companion AI Skill: [`EphysFlow-Agent`](https://github.com/Gregliu9627/EphysFlow-Agent)
 
 **EphysFlow** is a reproducible, QC-first, animal-level in-vivo extracellular electrophysiology pipeline and downstream statistical engine built for real-world neuroscience workflows.
 
@@ -14,6 +14,8 @@ With **1 Excel study workbook (`experiment_sheet.xlsx`) + 9 stateful CLI command
 
 ```bash
 pip install ephysflow
+# Or install latest GitHub main directly:
+# pip install "git+https://github.com/Gregliu9627/EphysFlow.git"
 # Or install in editable mode from source:
 # pip install -e .
 

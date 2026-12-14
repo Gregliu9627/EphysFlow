@@ -26,6 +26,7 @@ import json
 import math
 from pathlib import Path
 from typing import Any, Sequence
+import warnings
 
 import numpy as np
 import pandas as pd
@@ -186,23 +187,67 @@ def compute_channel_qc(
             hp_sd[c0:c1] = robust_sd[c0:c1].copy()
 
     dead_abs = cfg.get("dead_rms_absolute")
+    min_plausible_raw = cfg.get("min_plausible_median_rms_uv", 0.35)
+    min_plausible_uv = (
+        float(min_plausible_raw)
+        if (min_plausible_raw is not None and str(min_plausible_raw).strip() != "")
+        else 0.0
+    )
     max_stuck = float(
         cfg.get("wbc_max_stuck_sample_fraction", 0.10)
         if dom == "WBC"
         else cfg.get("lfp_max_stuck_sample_fraction", 0.35)
     )
+    wbc_rel_stuck_min = float(cfg.get("wbc_relative_stuck_min_fraction", 0.05))
+    wbc_rel_stuck_mult = float(cfg.get("wbc_relative_stuck_multiplier", 10.0))
     profile = str(cfg.get("profile", "standard")).lower()
     min_rms_ratio = float(cfg.get("min_rms_ratio", 0.2))
     max_rms_ratio = float(cfg.get("max_rms_ratio", 5.0))
-    std_min_mad_ratio = float(cfg.get("standard_min_robust_rms_ratio", 0.05))
+    std_min_mad_ratio = float(cfg.get("standard_min_robust_rms_ratio", 0.10))
     std_max_mad_ratio = float(cfg.get("standard_max_robust_rms_ratio", 12.0))
 
     valid_rms = ac_rms[np.isfinite(ac_rms) & (ac_rms > 0)]
     median_rms = float(np.median(valid_rms)) if valid_rms.size else float("nan")
+    scale_suspect = bool(
+        min_plausible_uv > 0.0 and math.isfinite(median_rms) and 0.0 < median_rms < min_plausible_uv
+    )
+    scale_warning_msg = ""
+    if scale_suspect:
+        scale_warning_msg = (
+            f"{recording_id} ({dom}): median channel AC RMS is {median_rms:.4g} uV "
+            f"(< {min_plausible_uv:g} uV); traces appear scaled in mV or V instead of uV. "
+            "Verify recording gain_to_uV (or set qc.min_plausible_median_rms_uv=null for dimensionless arrays)."
+        )
+        warnings.warn(scale_warning_msg, UserWarning, stacklevel=2)
     valid_rsd = robust_sd[np.isfinite(robust_sd) & (robust_sd > 0)]
     median_rsd = float(np.median(valid_rsd)) if valid_rsd.size else float("nan")
     valid_hpsd = hp_sd[np.isfinite(hp_sd) & (hp_sd > 0)]
     median_hpsd = float(np.median(valid_hpsd)) if valid_hpsd.size else float("nan")
+
+    # Breakdown-resistant live-channel reference for low-RMS dead-wire detection:
+    # exclude open-circuit high-hum wires first, then take the 75th percentile so up to
+    # ~50%+ dead headstage banks cannot depress the reference median into the ~2 uV floor.
+    if valid_rsd.size and math.isfinite(median_rsd) and median_rsd > 0.0:
+        non_hum_rsd = valid_rsd[valid_rsd <= std_max_mad_ratio * median_rsd]
+        if non_hum_rsd.size == 0:
+            non_hum_rsd = valid_rsd
+        ref_low_rsd = float(np.percentile(non_hum_rsd, 75.0))
+    else:
+        ref_low_rsd = median_rsd
+
+    if valid_hpsd.size and math.isfinite(median_hpsd) and median_hpsd > 0.0:
+        non_hum_hpsd = valid_hpsd[valid_hpsd <= std_max_mad_ratio * median_hpsd]
+        if non_hum_hpsd.size == 0:
+            non_hum_hpsd = valid_hpsd
+        ref_low_hpsd = float(np.percentile(non_hum_hpsd, 75.0))
+    else:
+        ref_low_hpsd = median_hpsd
+
+    wbc_stuck_p25 = float("nan")
+    if dom == "WBC" and n_ch >= 4:
+        fin_st = stuck_frac[np.isfinite(stuck_frac) & (finite_fraction >= 0.999)]
+        if fin_st.size >= 4:
+            wbc_stuck_p25 = float(np.percentile(fin_st, 25.0))
 
     rows: list[dict[str, Any]] = []
     for i, cid in enumerate(ch_ids):
@@ -220,7 +265,18 @@ def compute_channel_qc(
             reasons.append("flat_or_zero_mad")
         if dead_abs is not None and math.isfinite(rms_val) and rms_val < float(dead_abs):
             reasons.append("dead_below_absolute_rms")
-        if st_val >= max_stuck:
+        if scale_suspect and math.isfinite(rms_val) and rms_val < min_plausible_uv:
+            reasons.append("sub_microvolt_scale_suspect")
+        is_rel_stuck_outlier = (
+            dom == "WBC"
+            and n_ch >= 4
+            and wbc_rel_stuck_min > 0.0
+            and wbc_rel_stuck_mult > 1.0
+            and math.isfinite(wbc_stuck_p25)
+            and wbc_stuck_p25 < 0.01
+            and st_val >= max(wbc_rel_stuck_min, wbc_rel_stuck_mult * wbc_stuck_p25)
+        )
+        if st_val >= max_stuck or is_rel_stuck_outlier:
             reasons.append("excess_stuck_samples")
         if fin_val < 0.999:
             reasons.append("nonfinite_samples")
@@ -230,10 +286,21 @@ def compute_channel_qc(
             if math.isfinite(ratio) and ratio > max_rms_ratio:
                 reasons.append("high_rms_outlier")
         elif n_ch >= 4 and math.isfinite(mad_ratio):
-            # In standard profile, reject chronically broken open-circuit hum wires or shorted dead wires
-            # via stationary baseline MAD ratio (using both broadband and spike-band MAD for low-RMS shorted checks
-            # so low-LFP brain regions with normal spike-band noise are not falsely dropped).
-            low_both = mad_ratio < std_min_mad_ratio and (not math.isfinite(hp_mad_ratio) or hp_mad_ratio < std_min_mad_ratio)
+            # In standard profile, reject chronically broken open-circuit hum wires or shorted/unplugged dead wires
+            # via stationary baseline MAD ratio (using both broadband and spike-band MAD against the non-hum
+            # upper-quartile live reference so low-LFP brain regions with normal spike-band noise are not dropped,
+            # while whole dead headstage banks cannot pull down the reference threshold).
+            low_mad_ratio = (
+                (sd_val / ref_low_rsd)
+                if (math.isfinite(ref_low_rsd) and ref_low_rsd > 0 and math.isfinite(sd_val))
+                else mad_ratio
+            )
+            low_hp_mad_ratio = (
+                (hp_sd_val / ref_low_hpsd)
+                if (math.isfinite(ref_low_hpsd) and ref_low_hpsd > 0 and math.isfinite(hp_sd_val))
+                else low_mad_ratio
+            )
+            low_both = low_mad_ratio < std_min_mad_ratio and (not math.isfinite(low_hp_mad_ratio) or low_hp_mad_ratio < std_min_mad_ratio)
             high_any = mad_ratio > std_max_mad_ratio or (math.isfinite(hp_mad_ratio) and hp_mad_ratio > std_max_mad_ratio)
             if low_both:
                 reasons.append("low_rms_outlier")
@@ -242,6 +309,8 @@ def compute_channel_qc(
 
         if any(r in {"flat_or_zero_mad", "dead_below_absolute_rms"} for r in reasons):
             label = "dead"
+        elif "sub_microvolt_scale_suspect" in reasons:
+            label = "scale_suspect"
         elif "excess_stuck_samples" in reasons:
             label = "low_resolution"
         elif any(r in {"high_rms_outlier", "nonfinite_samples"} for r in reasons):
@@ -271,7 +340,7 @@ def compute_channel_qc(
 
     qc_df = pd.DataFrame(rows)
     n_usable = int(qc_df["is_usable"].sum()) if not qc_df.empty else 0
-    summary = {
+    summary: dict[str, Any] = {
         "recording_id": str(recording_id),
         "stream_id": dom,
         "sampling_rate_hz": sf,
@@ -279,7 +348,10 @@ def compute_channel_qc(
         "n_channels": n_ch,
         "n_usable_initial": n_usable,
         "qc_profile": profile,
+        "unit_scale_suspect": scale_suspect,
     }
+    if scale_warning_msg:
+        summary["unit_scale_warning"] = scale_warning_msg
     return qc_df, summary
 
 

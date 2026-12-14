@@ -13,11 +13,14 @@ into one clean multi-sheet Excel workbook + `project.yaml`:
 
 from __future__ import annotations
 
+from concurrent.futures import ProcessPoolExecutor
 import datetime as _dt
 import json
+import multiprocessing
+import os
 from pathlib import Path
 import re
-from typing import Any
+from typing import Any, Sequence
 from xml.etree import ElementTree as ET
 from xml.sax.saxutils import escape as xml_escape
 import zipfile
@@ -28,7 +31,7 @@ import yaml
 
 from ..config import bundled_config_path
 from ..contracts import validate_analysis_contracts, validate_hardware_sorting_contract
-from ..io import detect_file_format, inspect_recording
+from ..io import detect_file_format, inspect_plexon_streams_and_events, inspect_recording
 
 _UNIT_RE = re.compile(r"^([+-]?\d+(?:\.\d+)?)\s*(ms|s|sec|secs|m|min|mins|h|hr|hrs)?$", re.IGNORECASE)
 _EXCEL_DATETIME_TAG = "__EXCEL_DATETIME_CELL__:"
@@ -472,8 +475,87 @@ def _load_optional_sheet_table(path: str | Path | None, default_cols: list[str])
     return pd.read_csv(p, dtype=str, keep_default_na=False)
 
 
+def _inspect_init_recording_task(task: dict[str, Any]) -> dict[str, Any]:
+    """Top-level picklable worker for `init_ephys_project` (enables parallel multi-.plx header scans)."""
+    fpath = Path(task["fpath_str"])
+    rid = str(task["rid"])
+    fmt = str(task["fmt"])
+    sampling_rate_hz = task.get("sampling_rate_hz")
+    extract_events = bool(task.get("extract_events", True))
+    paired_lf_str = task.get("paired_lf_str")
+
+    dur_s = np.nan
+    sf = sampling_rate_hz if sampling_rate_hz is not None else np.nan
+    n_ch = np.nan
+    cache_gib = 0.0
+    wbc_stream_id_val = ""
+    lfp_stream_id_val = ""
+    ev_rows: list[dict[str, Any]] = []
+    if fmt == "plexon" and fpath.suffix.lower() in {".plx", ".pl2"}:
+        try:
+            plx_meta = inspect_plexon_streams_and_events(fpath)
+            wbc_stream_id_val = str(plx_meta.get("wbc_stream_id") or "")
+            lfp_stream_id_val = str(plx_meta.get("lfp_stream_id") or "")
+            if extract_events:
+                for ev_i, ev_item in enumerate(plx_meta.get("events") or [], start=1):
+                    ev_rows.append(
+                        {
+                            "recording_id": rid,
+                            "event_id": f"{rid}_ev{ev_i:03d}",
+                            "event_name": str(ev_item["event_name"]),
+                            "event_time_s": round(float(ev_item["event_time_s"]), 6),
+                        }
+                    )
+        except Exception:
+            pass
+    inspect_meta_row: dict[str, Any] = {}
+    if sampling_rate_hz:
+        inspect_meta_row["sampling_rate_hz"] = sampling_rate_hz
+    if wbc_stream_id_val:
+        inspect_meta_row["wbc_stream_id"] = wbc_stream_id_val
+    try:
+        info = inspect_recording(
+            fpath,
+            recording_id=rid,
+            metadata_row=inspect_meta_row or None,
+        )
+        dur_s = round(info.duration_s, 6)
+        sf = info.sampling_rate_hz
+        n_ch = info.n_channels
+        cache_gib = info.estimated_cache_gib
+    except Exception:
+        pass
+
+    # Leave group & animal_id explicitly UNCONFIRMED/blank so precheck refuses
+    # until the researcher enters the real biological mapping (never guesses!).
+    rec_row_entry: dict[str, Any] = {
+        "recording_id": rid,
+        "file_path": str(fpath),
+        "file_format": fmt,
+        "sampling_rate_hz": sf,
+        "duration_s": dur_s,
+        "n_channels": n_ch,
+        "group": "UNCONFIRMED_GROUP",
+        "animal_id": "",
+        "wb_input_reference": "unknown",
+        "lfp_input_reference": "unknown",
+        "wbc_stream_id": wbc_stream_id_val,
+        "lfp_stream_id": lfp_stream_id_val,
+        "estimated_cache_gib": cache_gib,
+    }
+    if paired_lf_str:
+        rec_row_entry["lfp_file_path"] = str(paired_lf_str)
+        rec_row_entry["lfp_file_format"] = "spikeglx"
+    return {
+        "idx": int(task["idx"]),
+        "rec_row_entry": rec_row_entry,
+        "ev_rows": ev_rows,
+        "cache_gib": float(cache_gib),
+    }
+
+
 def init_ephys_project(
-    raw_dir: str | Path,
+    raw_dir: str | Path | Sequence[str | Path],
     project_dir: str | Path,
     *,
     template: str = "evoked-psth",
@@ -484,19 +566,40 @@ def init_ephys_project(
     regions_csv: str | Path | None = None,
     geometry_csv: str | Path | None = None,
     overwrite: bool = False,
+    n_jobs: int | None = None,
 ) -> dict[str, Any]:
-    """Scan raw recordings and scaffold `experiment_sheet.xlsx` + `project.yaml`."""
-    src = Path(raw_dir).expanduser().resolve()
-    proj = Path(project_dir).expanduser().resolve()
-    if not src.exists():
-        raise FileNotFoundError(f"Raw data path not found: {src}")
-
-    patterns = [p.strip() for p in file_glob.split(",") if p.strip()]
-    oe_dirs: list[Path] = []
-    files: list[Path] = []
-    if src.is_file():
-        files = [src]
+    """Scan raw recordings (single or multiple paths/folders) and scaffold `experiment_sheet.xlsx` + `project.yaml`."""
+    if isinstance(raw_dir, (str, Path)):
+        raw_items = [raw_dir]
     else:
+        raw_items = list(raw_dir)
+    if not raw_items:
+        raise ValueError("At least one raw_dir path is required.")
+
+    srcs: list[Path] = []
+    seen_srcs: set[Path] = set()
+    for item in raw_items:
+        s_res = Path(item).expanduser().resolve()
+        if not s_res.exists():
+            raise FileNotFoundError(f"Raw data path not found: {s_res}")
+        if s_res not in seen_srcs:
+            seen_srcs.add(s_res)
+            srcs.append(s_res)
+
+    proj = Path(project_dir).expanduser().resolve()
+    patterns = [p.strip() for p in file_glob.split(",") if p.strip()]
+
+    src_for_entry: dict[Path, Path] = {}
+    all_oe_dirs: set[Path] = set()
+    all_nlx_dirs: set[Path] = set()
+    all_files: list[Path] = []
+
+    for src in srcs:
+        if src.is_file():
+            all_files.append(src)
+            src_for_entry.setdefault(src, src)
+            continue
+
         # Discover Open Ephys dataset folders FIRST (both binary `structure.oebin` and legacy
         # `*.continuous` folders) so auxiliary files like continuous.dat, sample_numbers.npy, and
         # timestamps.npy inside an Open Ephys folder are NEVER registered as standalone recordings!
@@ -535,13 +638,15 @@ def init_ephys_project(
                 if not any(c_dir == oe_r or oe_r in c_dir.parents for oe_r in oe_candidates):
                     oe_candidates.add(c_dir)
 
-        # Deduplicate nested Open Ephys roots (keep outermost root)
-        oe_dirs = sorted(
+        # Deduplicate nested Open Ephys roots (keep outermost root within this src)
+        oe_dirs_src = sorted(
             d for d in oe_candidates if not any(other != d and other in d.parents for other in oe_candidates)
         )
-        oe_dir_set = set(oe_dirs)
+        oe_dir_set = set(oe_dirs_src)
+        for d in oe_dirs_src:
+            all_oe_dirs.add(d)
+            src_for_entry.setdefault(d, src)
 
-        nlx_dirs: set[Path] = set()
         for pat in patterns:
             for cand_f in sorted(src.rglob(pat)):
                 if not cand_f.is_file():
@@ -550,15 +655,18 @@ def init_ephys_project(
                 if any(oe_r in res_f.parents for oe_r in oe_dir_set):
                     continue
                 if res_f.suffix.lower() == ".ncs":
-                    nlx_dirs.add(res_f.parent.resolve())
+                    nlx_d = res_f.parent.resolve()
+                    all_nlx_dirs.add(nlx_d)
+                    src_for_entry.setdefault(nlx_d, src)
                     continue
-                files.append(res_f)
+                all_files.append(res_f)
+                src_for_entry.setdefault(res_f, src)
 
     discovered = sorted(
-        {*oe_dirs, *(nlx_dirs if not src.is_file() else set()), *(p.resolve() for p in files if p.is_file())}
+        {*all_oe_dirs, *all_nlx_dirs, *(p.resolve() for p in all_files if p.is_file())}
     )
     if not discovered:
-        raise ValueError(f"No recordings matching {patterns} or Open Ephys datasets found under {src}")
+        raise ValueError(f"No recordings matching {patterns} or Open Ephys datasets found under {srcs}")
 
     # Auto-pair SpikeGLX `<base>.ap.bin` + `<base>.lf.bin` (with sibling `.meta`) into a single recording row!
     sglx_lfp_by_ap: dict[Path, Path] = {}
@@ -588,12 +696,25 @@ def init_ephys_project(
         stem_counts[fp_c.stem] = stem_counts.get(fp_c.stem, 0) + 1
     used_rids: set[str] = set()
 
+    tasks: list[dict[str, Any]] = []
+    n_heavy = 0
     for idx, fpath in enumerate(files, start=1):
-        if stem_counts.get(fpath.stem, 0) > 1 and not src.is_file():
-            try:
-                rel_no_ext = fpath.relative_to(src).with_suffix("")
-                base_rid = "__".join(p for p in rel_no_ext.parts if p)
-            except ValueError:
+        matched_src = src_for_entry.get(fpath, srcs[0])
+        if stem_counts.get(fpath.stem, 0) > 1:
+            if len(srcs) == 1 and not matched_src.is_file():
+                try:
+                    rel_no_ext = fpath.relative_to(matched_src).with_suffix("")
+                    base_rid = "__".join(p for p in rel_no_ext.parts if p)
+                except ValueError:
+                    base_rid = f"{fpath.parent.name}__{fpath.stem}"
+            elif not matched_src.is_file() and fpath != matched_src:
+                try:
+                    rel_no_ext = fpath.relative_to(matched_src).with_suffix("")
+                    rel_parts = [p for p in rel_no_ext.parts if p]
+                    base_rid = "__".join([matched_src.name, *rel_parts]) if matched_src.name else "__".join(rel_parts)
+                except ValueError:
+                    base_rid = f"{fpath.parent.name}__{fpath.stem}"
+            else:
                 base_rid = f"{fpath.parent.name}__{fpath.stem}"
         else:
             base_rid = fpath.stem
@@ -605,46 +726,48 @@ def init_ephys_project(
             rid = f"{rid}_{suffix}"
         used_rids.add(rid)
         fmt = detect_file_format(fpath)
-        dur_s = np.nan
-        sf = sampling_rate_hz if sampling_rate_hz is not None else np.nan
-        n_ch = np.nan
-        cache_gib = 0.0
-        try:
-            info = inspect_recording(
-                fpath,
-                recording_id=rid,
-                metadata_row={"sampling_rate_hz": sampling_rate_hz} if sampling_rate_hz else None,
-            )
-            dur_s = round(info.duration_s, 4)
-            sf = info.sampling_rate_hz
-            n_ch = info.n_channels
-            cache_gib = info.estimated_cache_gib
-            total_cache_gib += cache_gib
-        except Exception:
-            pass
-
-        # Leave group & animal_id explicitly UNCONFIRMED/blank so precheck refuses
-        # until the researcher enters the real biological mapping (never guesses!).
+        if fmt == "plexon":
+            n_heavy += 1
+        elif fpath.is_file():
+            try:
+                if fpath.stat().st_size >= 64 * 1024 * 1024:
+                    n_heavy += 1
+            except OSError:
+                pass
         paired_lf = sglx_lfp_by_ap.get(fpath)
-        rec_row_entry: dict[str, Any] = {
-            "recording_id": rid,
-            "file_path": str(fpath),
-            "file_format": fmt,
-            "sampling_rate_hz": sf,
-            "duration_s": dur_s,
-            "n_channels": n_ch,
-            "group": "UNCONFIRMED_GROUP",
-            "animal_id": "",
-            "wb_input_reference": "unknown",
-            "lfp_input_reference": "unknown",
-            "wbc_stream_id": "",
-            "lfp_stream_id": "",
-            "estimated_cache_gib": cache_gib,
-        }
-        if paired_lf is not None:
-            rec_row_entry["lfp_file_path"] = str(paired_lf)
-            rec_row_entry["lfp_file_format"] = "spikeglx"
-        rec_rows.append(rec_row_entry)
+        tasks.append(
+            {
+                "idx": idx,
+                "fpath_str": str(fpath),
+                "rid": rid,
+                "fmt": fmt,
+                "sampling_rate_hz": sampling_rate_hz,
+                "extract_events": events_csv is None,
+                "paired_lf_str": str(paired_lf) if paired_lf is not None else None,
+            }
+        )
+
+    if n_jobs is not None:
+        eff_jobs = max(1, min(len(tasks), int(n_jobs))) if (int(n_jobs) > 1 and len(tasks) >= 2) else 1
+    else:
+        eff_jobs = min(len(tasks), max(1, min(16, os.cpu_count() or 1))) if (n_heavy >= 2 and len(tasks) >= 2) else 1
+
+    if eff_jobs > 1:
+        try:
+            with ProcessPoolExecutor(
+                max_workers=eff_jobs, mp_context=multiprocessing.get_context("spawn")
+            ) as ex:
+                task_results = list(ex.map(_inspect_init_recording_task, tasks))
+        except (OSError, PermissionError, RuntimeError):
+            task_results = [_inspect_init_recording_task(t) for t in tasks]
+    else:
+        task_results = [_inspect_init_recording_task(t) for t in tasks]
+
+    task_results.sort(key=lambda r: int(r["idx"]))
+    for res_t in task_results:
+        rec_rows.append(res_t["rec_row_entry"])
+        ev_rows.extend(res_t["ev_rows"])
+        total_cache_gib += float(res_t["cache_gib"])
 
     # Hardware sheet intentionally leaves electrode_type & sorting_mode UNCONFIRMED so Gate 1 is mandatory!
     hw_df = pd.DataFrame(
@@ -722,6 +845,8 @@ def init_ephys_project(
     proj_yaml.write_text(yaml.safe_dump(project_meta, sort_keys=False, allow_unicode=True), encoding="utf-8")
     return {
         "project_dir": str(proj),
+        "raw_dir": str(srcs[0]) if len(srcs) == 1 else [str(s) for s in srcs],
+        "raw_dirs": [str(s) for s in srcs],
         **project_meta,
         "sheet_path": str(sheet_path),
         "derivatives_dir": str((proj / "derivatives").resolve()),
@@ -849,22 +974,20 @@ def compile_experiment_sheet(sheet_path: str | Path, metadata_dir: str | Path) -
                     resolved_paths.append(str(cand_p))
             rec_df[pcol] = resolved_paths
 
-    # Resolve flexible time strings in Events and Epochs (auto-computing duration_s for headerless .bin/.dat/.npy!)
+    # Resolve flexible time strings in Events and Epochs (auto-computing exact duration_s for
+    # headerless .bin/.dat/.npy so rounded 4-decimal workbook entries never overshoot END by 25-50 us!)
     dur_by_rec: dict[str, float] = {}
     if not rec_df.empty and "recording_id" in rec_df.columns:
         for idx_r, row_s in rec_df.iterrows():
             rid_s = _cell_str(row_s.get("recording_id"))
             d = _first_pos_float(row_s, "duration_s")
-            if np.isfinite(d) and d > 0.0:
-                dur_by_rec[rid_s] = d
-                continue
             fp_raw = _cell_str(row_s.get("wbc_file_path")) or _cell_str(row_s.get("file_path"))
             fs_v = _first_pos_float(row_s, "wbc_sampling_rate_hz", "sampling_rate_hz")
+            inferred_dur: float | None = None
             if fp_raw and np.isfinite(fs_v) and fs_v > 0.0:
                 fp_obj = Path(fp_raw)
                 if fp_obj.is_file():
                     suf = fp_obj.suffix.lower()
-                    inferred_dur: float | None = None
                     if suf == ".npy":
                         try:
                             arr_mm = np.load(fp_obj, mmap_mode="r")
@@ -883,12 +1006,17 @@ def compile_experiment_sheet(sheet_path: str | Path, metadata_dir: str | Path) -
                                     inferred_dur = float(fsize // frame_b) / fs_v
                             except Exception:
                                 inferred_dur = None
-                    if inferred_dur is not None and np.isfinite(inferred_dur) and inferred_dur > 0.0:
-                        dur_by_rec[rid_s] = inferred_dur
-                        if "duration_s" in rec_df.columns:
-                            if rec_df["duration_s"].dtype != object and not pd.api.types.is_float_dtype(rec_df["duration_s"]):
-                                rec_df["duration_s"] = rec_df["duration_s"].astype(object)
-                            rec_df.at[idx_r, "duration_s"] = round(inferred_dur, 4)
+            if np.isfinite(d) and d > 0.0:
+                if inferred_dur is not None and np.isfinite(inferred_dur) and inferred_dur > 0.0 and abs(d - inferred_dur) <= 1e-3:
+                    dur_by_rec[rid_s] = inferred_dur
+                else:
+                    dur_by_rec[rid_s] = d
+            elif inferred_dur is not None and np.isfinite(inferred_dur) and inferred_dur > 0.0:
+                dur_by_rec[rid_s] = inferred_dur
+                if "duration_s" in rec_df.columns:
+                    if rec_df["duration_s"].dtype != object and not pd.api.types.is_float_dtype(rec_df["duration_s"]):
+                        rec_df["duration_s"] = rec_df["duration_s"].astype(object)
+                    rec_df.at[idx_r, "duration_s"] = round(inferred_dur, 6)
 
     if not ev_df.empty and "event_time_s" in ev_df.columns:
         ev_df["event_time_s"] = [

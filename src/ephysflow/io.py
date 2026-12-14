@@ -9,13 +9,347 @@ SpikeInterface-readable continuous format (`intan`, `openephys`, `neuralynx`,
 
 from __future__ import annotations
 
+from collections import OrderedDict
+import contextlib
 from dataclasses import dataclass
 import inspect
 from pathlib import Path
 import re
+import threading
+import types
 from typing import Any, Iterator, Mapping, Sequence
+import warnings
 
 import numpy as np
+
+_PLEXON_RAWIO_CACHE: OrderedDict[tuple[str, int, int], Any] = OrderedDict()
+_PLEXON_CACHE_LOCK = threading.Lock()
+_PLEXON_PATCH_LOCK = threading.Lock()
+_PLEXON_CACHE_MAX = 2
+
+
+def _patch_plexon_rawio_tail_slice(neo_reader: Any) -> Any:
+    """Fix Neo <=0.14.x PlexonRawIO._get_analogsignal_chunk `border == 0 -> data[:-0]` tail-zeroing bug.
+
+    Also edge-holds any trailing 1-sample per-channel length delta (e.g. OmniPlex FP streams where
+    native channel length is 1 sample shorter than stream length) without crashing or injecting zeros.
+    """
+    if neo_reader is None or type(neo_reader).__name__ != "PlexonRawIO":
+        return neo_reader
+    if getattr(neo_reader, "_ephysflow_tail_patched", False):
+        return neo_reader
+
+    def _safe_get_analogsignal_chunk(
+        self_nr: Any,
+        block_index: int,
+        seg_index: int,
+        i_start: int | None,
+        i_stop: int | None,
+        stream_index: int,
+        channel_indexes: Any,
+    ) -> np.ndarray:
+        signal_channels = self_nr.header["signal_channels"]
+        signal_streams = self_nr.header["signal_streams"]
+        stream_id = signal_streams[stream_index]["id"]
+
+        start_i = 0 if i_start is None else int(i_start)
+        stop_i = int(self_nr._stream_id_samples[stream_id]) if i_stop is None else int(i_stop)
+
+        mask = signal_channels["stream_id"] == stream_id
+        sel_chs = signal_channels[mask]
+        if channel_indexes is not None:
+            sel_chs = sel_chs[channel_indexes]
+        channel_ids = sel_chs["id"]
+
+        n_need = max(0, stop_i - start_i)
+        raw_signals = np.zeros((n_need, channel_ids.size), dtype="int16")
+        if n_need == 0:
+            return raw_signals
+
+        blocks_type5 = self_nr._data_blocks[5]
+        for c, channel_id in enumerate(channel_ids):
+            chan_int = int(channel_id)
+            data_blocks = blocks_type5.get(np.int32(chan_int))
+            if data_blocks is None:
+                data_blocks = blocks_type5.get(chan_int)
+            if data_blocks is None or len(data_blocks) == 0:
+                continue
+
+            bl0 = max(0, int(np.searchsorted(data_blocks["cumsum"], start_i, side="right")) - 1)
+            bl1 = int(np.searchsorted(data_blocks["cumsum"], stop_i, side="right"))
+            ind = 0
+            for bl in range(bl0, bl1):
+                ind0 = int(data_blocks[bl]["pos"])
+                ind1 = ind0 + int(data_blocks[bl]["size"])
+                data = self_nr._memmap[ind0:ind1].view("int16")
+                cs_bl = int(data_blocks[bl]["cumsum"])
+                if bl == bl1 - 1:
+                    r_border = int(data.size) - (stop_i - cs_bl)
+                    if r_border >= int(data.size):
+                        data = data[:0]
+                    elif r_border > 0:
+                        data = data[:-r_border]
+                if bl == bl0:
+                    l_border = start_i - cs_bl
+                    if l_border >= int(data.size):
+                        data = data[:0]
+                    elif l_border > 0:
+                        data = data[l_border:]
+                take = min(int(data.size), n_need - ind)
+                if take > 0:
+                    raw_signals[ind : ind + take, c] = data[:take]
+                    ind += take
+            if 0 < ind < n_need:
+                raw_signals[ind:, c] = raw_signals[ind - 1, c]
+            elif ind == 0 and len(data_blocks) > 0:
+                last_b = data_blocks[-1]
+                l_pos = int(last_b["pos"])
+                l_sz = int(last_b["size"])
+                if l_sz >= 2:
+                    last_arr = self_nr._memmap[l_pos : l_pos + l_sz].view("int16")
+                    if last_arr.size > 0:
+                        raw_signals[:, c] = last_arr[-1]
+        return raw_signals
+
+    neo_reader._get_analogsignal_chunk = types.MethodType(_safe_get_analogsignal_chunk, neo_reader)
+    neo_reader._ephysflow_tail_patched = True
+    return neo_reader
+
+
+def _get_cached_plexon_rawio(p: Path) -> Any:
+    """Parse a Plexon `.plx` header at most once per process for a given `(path, size, mtime_ns)`."""
+    import neo.rawio
+
+    resolved = p.expanduser().resolve()
+    st = resolved.stat()
+    cache_key = (str(resolved), int(st.st_size), int(st.st_mtime_ns))
+    with _PLEXON_CACHE_LOCK:
+        cached = _PLEXON_RAWIO_CACHE.get(cache_key)
+        if cached is not None:
+            _PLEXON_RAWIO_CACHE.move_to_end(cache_key)
+            return cached
+
+    sig = inspect.signature(neo.rawio.PlexonRawIO.__init__).parameters
+    init_kw: dict[str, Any] = {"filename": str(resolved)}
+    if "progress_bar" in sig:
+        init_kw["progress_bar"] = False
+    reader = neo.rawio.PlexonRawIO(**init_kw)
+    reader.parse_header()
+    _patch_plexon_rawio_tail_slice(reader)
+
+    with _PLEXON_CACHE_LOCK:
+        _PLEXON_RAWIO_CACHE[cache_key] = reader
+        _PLEXON_RAWIO_CACHE.move_to_end(cache_key)
+        while len(_PLEXON_RAWIO_CACHE) > _PLEXON_CACHE_MAX:
+            _PLEXON_RAWIO_CACHE.popitem(last=False)
+    return reader
+
+
+@contextlib.contextmanager
+def _use_cached_plexon_rawio(p: Path, cached_reader: Any) -> Iterator[None]:
+    """Inject a pre-parsed `PlexonRawIO` into `PlexonRecordingExtractor` without changing extractor class."""
+    resolved_s = str(p.expanduser().resolve())
+    ext_cls = None
+    try:
+        from spikeinterface.extractors import extractor_classes as _se_classes
+
+        ext_cls = getattr(_se_classes, "PlexonRecordingExtractor", None)
+    except ImportError:
+        import spikeinterface.extractors as se
+
+        ext_cls = getattr(se, "PlexonRecordingExtractor", None)
+    if ext_cls is None or not hasattr(ext_cls, "get_neo_io_reader"):
+        yield
+        return
+
+    with _PLEXON_PATCH_LOCK:
+        orig_fn = ext_cls.get_neo_io_reader
+
+        @classmethod  # type: ignore[misc]
+        def _cached_get_neo_io_reader(cls: Any, rawio_class: Any, **neo_kwargs: Any) -> Any:
+            fn = neo_kwargs.get("filename")
+            if str(rawio_class) == "PlexonRawIO" and fn is not None:
+                try:
+                    if str(Path(fn).expanduser().resolve()) == resolved_s:
+                        return cached_reader
+                except Exception:
+                    pass
+            return orig_fn(rawio_class, **neo_kwargs)
+
+        ext_cls.get_neo_io_reader = _cached_get_neo_io_reader
+        try:
+            yield
+        finally:
+            ext_cls.get_neo_io_reader = orig_fn
+
+
+def _select_default_plexon_stream_id(
+    stream_ids: Sequence[str],
+    stream_names: Sequence[str],
+    *,
+    stream_domain: str,
+    file_name: str,
+    allow_wbc_fallback_for_lfp: bool = True,
+) -> str:
+    """Auto-disambiguate multi-stream Plexon `.plx`/`.pl2` files (`WB` for WBC, `FP` for LFP, skipping `SPKC`)."""
+    sids = [str(s) for s in stream_ids]
+    snames = [str(s) for s in stream_names]
+    if not sids:
+        raise ValueError(f"{file_name}: Plexon file contains no continuous signal streams.")
+    if len(sids) == 1:
+        return sids[0]
+
+    dom_up = str(stream_domain or "WBC").strip().upper()
+
+    def _is_lfp(sid: str, sname: str) -> bool:
+        sl = sid.strip().lower()
+        nl = sname.strip().lower()
+        return sl in {"fp", "fpl", "lfp", "lf"} or ("low pass" in nl) or ("lfp" in nl)
+
+    def _is_spkc(sid: str, sname: str) -> bool:
+        sl = sid.strip().lower()
+        nl = sname.strip().lower()
+        return sl in {"spkc", "sp"} or ("spkc" in nl) or ("high pass" in nl)
+
+    def _is_wb(sid: str, sname: str) -> bool:
+        if _is_spkc(sid, sname) or _is_lfp(sid, sname):
+            return False
+        sl = sid.strip().lower()
+        nl = sname.strip().lower()
+        return sl in {"wb", "wbc", "wideband"} or ("wideband" in nl)
+
+    lfp_cands = [sid for sid, sn in zip(sids, snames) if _is_lfp(sid, sn)]
+    wb_cands = [sid for sid, sn in zip(sids, snames) if _is_wb(sid, sn)]
+    spkc_cands = [sid for sid, sn in zip(sids, snames) if _is_spkc(sid, sn)]
+
+    if dom_up == "LFP":
+        if len(lfp_cands) == 1:
+            return lfp_cands[0]
+        if len(lfp_cands) > 1:
+            raise ValueError(
+                f"{file_name}: multiple Plexon LFP streams found ({lfp_cands}); specify explicit lfp_stream_id."
+            )
+        if allow_wbc_fallback_for_lfp and len(wb_cands) == 1:
+            return wb_cands[0]
+        raise ValueError(
+            f"{file_name}: multi-stream Plexon file ({sids}) has no unambiguous LFP stream; specify explicit lfp_stream_id."
+        )
+
+    if len(wb_cands) == 1:
+        return wb_cands[0]
+    if len(wb_cands) > 1:
+        raise ValueError(
+            f"{file_name}: multiple Plexon wideband streams found ({wb_cands}); specify explicit wbc_stream_id."
+        )
+    if spkc_cands:
+        raise ValueError(
+            f"{file_name}: multi-stream Plexon file ({sids}) lacks a wideband ('WB') stream and only exposes "
+            f"hardware high-passed stream(s) {spkc_cands} (which distort spike waveform morphology). "
+            "Specify explicit wbc_stream_id (e.g. 'SPKC') if intentionally using hardware-filtered traces."
+        )
+    raise ValueError(
+        f"{file_name}: ambiguous multi-stream Plexon file ({sids}); specify explicit wbc_stream_id."
+    )
+
+
+def _fix_plexon_plx_mv_gain_to_uv(rec: Any) -> Any:
+    """Correct Neo PlexonRawIO `.plx` channels whose `units == ''` causes SpikeInterface to store `mV/bit` as `gain_to_uV`."""
+    prop_keys = set(rec.get_property_keys()) if hasattr(rec, "get_property_keys") else set()
+    if "physical_unit" not in prop_keys:
+        return rec
+    phys_u = rec.get_property("physical_unit")
+    cur_g = rec.get_channel_gains() if hasattr(rec, "get_channel_gains") else None
+    if phys_u is None or cur_g is None or len(phys_u) != len(cur_g):
+        return rec
+    empty_u = np.array([str(u).strip() == "" for u in phys_u], dtype=bool)
+    if not bool(np.any(empty_u)):
+        return rec
+    new_g = np.asarray(cur_g, dtype=np.float64).copy()
+    new_g[empty_u] *= 1000.0
+    cur_o = rec.get_channel_offsets() if hasattr(rec, "get_channel_offsets") else None
+    new_o = np.asarray(cur_o, dtype=np.float64).copy() if cur_o is not None else np.zeros_like(new_g)
+    new_o[empty_u] *= 1000.0
+    rec.set_channel_gains(new_g)
+    rec.set_channel_offsets(new_o)
+    new_phys = np.array([("uV" if is_e else str(u)) for u, is_e in zip(phys_u, empty_u)], dtype=object)
+    rec.set_property("physical_unit", new_phys)
+    return rec
+
+
+def inspect_plexon_streams_and_events(file_path: str | Path) -> dict[str, Any]:
+    """Return auto-resolved `(wbc_stream_id, lfp_stream_id)` and non-empty `.plx` event timestamps."""
+    import spikeinterface.extractors as se
+
+    p = Path(file_path).expanduser().resolve()
+    out: dict[str, Any] = {"wbc_stream_id": "", "lfp_stream_id": "", "events": []}
+    if p.suffix.lower() == ".pl2":
+        stream_names, stream_ids = se.get_neo_streams("plexon2", str(p))
+        try:
+            out["wbc_stream_id"] = _select_default_plexon_stream_id(
+                stream_ids, stream_names, stream_domain="WBC", file_name=p.name
+            )
+        except ValueError:
+            pass
+        try:
+            lfp_sid = _select_default_plexon_stream_id(
+                stream_ids,
+                stream_names,
+                stream_domain="LFP",
+                file_name=p.name,
+                allow_wbc_fallback_for_lfp=False,
+            )
+            if lfp_sid and lfp_sid != out["wbc_stream_id"]:
+                out["lfp_stream_id"] = lfp_sid
+        except ValueError:
+            pass
+        return out
+
+    if p.suffix.lower() != ".plx":
+        return out
+
+    nr = _get_cached_plexon_rawio(p)
+    sig_streams = nr.header.get("signal_streams", [])
+    stream_ids = [str(s["id"]) for s in sig_streams]
+    stream_names = [str(s["name"]) for s in sig_streams]
+    try:
+        out["wbc_stream_id"] = _select_default_plexon_stream_id(
+            stream_ids, stream_names, stream_domain="WBC", file_name=p.name
+        )
+    except ValueError:
+        pass
+    try:
+        lfp_sid = _select_default_plexon_stream_id(
+            stream_ids,
+            stream_names,
+            stream_domain="LFP",
+            file_name=p.name,
+            allow_wbc_fallback_for_lfp=False,
+        )
+        if lfp_sid and lfp_sid != out["wbc_stream_id"]:
+            out["lfp_stream_id"] = lfp_sid
+    except ValueError:
+        pass
+
+    ev_chs = nr.header.get("event_channels", [])
+    ev_list: list[dict[str, Any]] = []
+    for ev_idx, ev_ch in enumerate(ev_chs):
+        ev_name = str(ev_ch["name"]).strip()
+        ev_cid = str(ev_ch["id"]).strip()
+        if ev_cid in {"258", "259"} or ev_name.lower() in {"start", "stop"}:
+            continue
+        try:
+            ts_raw, _, _ = nr.get_event_timestamps(block_index=0, seg_index=0, event_channel_index=ev_idx)
+            if ts_raw is None or len(ts_raw) == 0:
+                continue
+            ts_sec = nr.rescale_event_timestamp(ts_raw, dtype="float64")
+        except Exception:
+            continue
+        for t_v in np.asarray(ts_sec, dtype=np.float64).tolist():
+            if np.isfinite(t_v) and t_v >= 0.0:
+                ev_list.append({"event_name": ev_name or f"EVT_{ev_cid}", "event_time_s": float(t_v)})
+    ev_list.sort(key=lambda item: (item["event_time_s"], item["event_name"]))
+    out["events"] = ev_list
+    return out
 
 
 @dataclass(frozen=True)
@@ -168,8 +502,30 @@ def open_stream_recording(
             kwargs["stream_id"] = sid_str
         elif sname_str is not None:
             kwargs["stream_name"] = sname_str
-        reader = se.read_plexon2 if p.suffix.lower() == ".pl2" else se.read_plexon
-        rec = reader(str(p), **kwargs)
+        if p.suffix.lower() == ".pl2":
+            if "stream_id" not in kwargs and "stream_name" not in kwargs:
+                sn_pl2, si_pl2 = se.get_neo_streams("plexon2", str(p))
+                if len(si_pl2) > 1:
+                    kwargs["stream_id"] = _select_default_plexon_stream_id(
+                        si_pl2, sn_pl2, stream_domain=stream_domain, file_name=p.name
+                    )
+            rec = se.read_plexon2(str(p), **kwargs)
+        else:
+            cached_nr = _get_cached_plexon_rawio(p)
+            if "stream_id" not in kwargs and "stream_name" not in kwargs:
+                sig_streams = cached_nr.header.get("signal_streams", [])
+                si_plx = [str(s["id"]) for s in sig_streams]
+                sn_plx = [str(s["name"]) for s in sig_streams]
+                if len(si_plx) > 1:
+                    kwargs["stream_id"] = _select_default_plexon_stream_id(
+                        si_plx, sn_plx, stream_domain=stream_domain, file_name=p.name
+                    )
+            with _use_cached_plexon_rawio(p, cached_nr):
+                rec = se.read_plexon(str(p), **kwargs)
+            _, nr_live = _unwrap_neo_reader(rec)
+            _patch_plexon_rawio_tail_slice(nr_live)
+            if gain_to_uV is None:
+                _fix_plexon_plx_mv_gain_to_uv(rec)
     elif fmt == "nwb":
         reader_nwb = getattr(se, "read_nwb_recording", None) or getattr(se, "read_nwb", None)
         if reader_nwb is None:

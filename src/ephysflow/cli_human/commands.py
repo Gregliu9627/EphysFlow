@@ -385,7 +385,7 @@ def register_project_commands(app: typer.Typer) -> None:
 
     @app.command("init", rich_help_panel=PROJECT_PANEL)
     def init_cmd(
-        raw_dir: Annotated[Path, typer.Option("--raw-dir", help="Folder (or single file) of raw recordings.")],
+        raw_dir: Annotated[list[Path], typer.Option("--raw-dir", help="Folder(s) or single file(s) of raw recordings (repeatable).")],
         out: Annotated[Path, typer.Option("--out", "-o", help="New project directory to initialize.")],
         template: Annotated[str, typer.Option("--template", "-t")] = "evoked-psth",
         file_glob: Annotated[str | None, typer.Option("--file-glob", help="Comma-separated filename patterns to scan.")] = None,
@@ -395,6 +395,7 @@ def register_project_commands(app: typer.Typer) -> None:
         regions_csv: Annotated[Path | None, typer.Option("--regions-csv", help="Optional CSV/Parquet to pre-populate the Regions sheet.")] = None,
         geometry_csv: Annotated[Path | None, typer.Option("--geometry-csv", help="Optional CSV/Parquet to pre-populate the Geometry sheet.")] = None,
         overwrite: Annotated[bool, typer.Option("--overwrite")] = False,
+        n_jobs: Annotated[int | None, typer.Option("--jobs", "-j", help="Worker processes for parallel multi-file header inspection (auto-scales for multi-.plx cohorts).")] = None,
     ) -> None:
         """Scan raw recordings and generate pre-filled `experiment_sheet.xlsx` + `project.yaml`."""
         init_kwargs: dict[str, Any] = {
@@ -402,6 +403,8 @@ def register_project_commands(app: typer.Typer) -> None:
             "sampling_rate_hz": sampling_rate_hz,
             "overwrite": overwrite,
         }
+        if n_jobs is not None:
+            init_kwargs["n_jobs"] = n_jobs
         if file_glob is not None and str(file_glob).strip():
             init_kwargs["file_glob"] = str(file_glob).strip()
         if events_csv is not None:
@@ -412,7 +415,8 @@ def register_project_commands(app: typer.Typer) -> None:
             init_kwargs["regions_csv"] = regions_csv
         if geometry_csv is not None:
             init_kwargs["geometry_csv"] = geometry_csv
-        meta = init_ephys_project(raw_dir, out, **init_kwargs)
+        raw_arg: Path | list[Path] = raw_dir[0] if len(raw_dir) == 1 else list(raw_dir)
+        meta = init_ephys_project(raw_arg, out, **init_kwargs)
         _update_state(Path(meta["project_dir"]), phase="initialized", n_recordings=meta["n_recordings_discovered"])
         typer.echo(f"Initialized EphysFlow project at {meta['project_dir']}")
         typer.echo(f"  Recordings discovered : {meta['n_recordings_discovered']}")
@@ -424,7 +428,8 @@ def register_project_commands(app: typer.Typer) -> None:
         project: Annotated[Path, typer.Argument(help="Project folder containing project.yaml.")],
         config: Annotated[Path | None, typer.Option("--config", "-c")] = None,
         recording_id: Annotated[list[str] | None, typer.Option("--recording-id", help="Optional recording ID(s) to precheck (repeatable).")] = None,
-        skip_completed: Annotated[bool, typer.Option("--skip-completed", help="Skip recordings whose QC/LFP outputs already exist and match current metadata/config.")] = False,
+        skip_completed: Annotated[bool, typer.Option("--skip-completed/--no-skip-completed", help="Reuse per-recording QC/LFP outputs whose provenance manifest matches current raw files, metadata, and config.")] = True,
+        force: Annotated[bool, typer.Option("--force", "-f", help="Force full recomputation of target recordings even when fresh cached outputs exist.")] = False,
     ) -> None:
         """Compile `experiment_sheet.xlsx`, enforce hardware/design gates, run chunked QC + drift + LFP, render `qc_report.html`."""
         ctx = _resolve_context(project, config_override=config, require_config=True)
@@ -468,9 +473,11 @@ def register_project_commands(app: typer.Typer) -> None:
             ev_df = read_table(active_meta / "events.csv") if (active_meta / "events.csv").is_file() else pd.DataFrame()
             ep_df = read_table(active_meta / "epochs.csv") if (active_meta / "epochs.csv").is_file() else pd.DataFrame()
             gdf_pre = read_table(active_meta / "geometry.csv") if (active_meta / "geometry.csv").is_file() else None
+            reg_df_pre = read_table(active_meta / "regions.csv") if (active_meta / "regions.csv").is_file() else None
             mode = str(hw_cfg.get("sorting_mode", "per_channel"))
             sorter = str(hw_cfg.get("sorter_name", cfg["sorting"]["primary_sorter"]))
             reref_mode_cfg = str(hw_cfg.get("lfp_rereference_mode") or cfg["lfp"].get("rereference_mode", "none")).strip().lower()
+            allow_cross_reg_lfp = bool(hw_cfg.get("allow_cross_region_reference", False))
 
             all_rec_ids = rec_df["recording_id"].astype(str).str.strip().tolist()
             selected_rids: set[str] | None = None
@@ -512,12 +519,49 @@ def register_project_commands(app: typer.Typer) -> None:
                     return "empty"
                 return canonical_json_sha256(sub_t.fillna("").astype(str).to_dict(orient="records"))
 
+            def _regions_sha(df_tbl: pd.DataFrame | None, rid_val: str) -> str:
+                if df_tbl is None or df_tbl.empty:
+                    return "empty"
+                if "recording_id" in df_tbl.columns:
+                    r_col = df_tbl["recording_id"].astype(object).where(df_tbl["recording_id"].notna(), "").astype(str).str.strip()
+                    sub_t = df_tbl.loc[r_col.isin({"", rid_val})]
+                else:
+                    sub_t = df_tbl
+                if sub_t.empty:
+                    return "empty"
+                return canonical_json_sha256(sub_t.fillna("").astype(str).to_dict(orient="records"))
+
             rec_rows_all = rec_df.to_dict(orient="records")
             expected_rec_states: dict[str, dict[str, Any]] = {}
             rec_src_paths_map: dict[str, list[Path]] = {}
             rec_cache_valid: dict[str, bool] = {}
             actual_stream_rates: dict[str, dict[str, float]] = {}
             lfp_stream_coverage: dict[str, dict[str, float]] = {}
+
+            def _snapshot_precheck_derived_shas(lay_obj: RecordingLayout) -> dict[str, str]:
+                tracked_rels = (
+                    ("qc", "qc_summary.json"),
+                    ("artifacts", EFFECTIVE_CHANNEL_QC_NAME),
+                    ("artifacts", "lfp_channel_qc_effective.parquet"),
+                    ("artifacts", "bad_intervals.parquet"),
+                    ("drift_audit", "drift_audit_summary.json"),
+                    ("lfp", "lfp_band_power.parquet"),
+                    ("lfp", "lfp_aperiodic.parquet"),
+                    ("lfp", "lfp_coupling.parquet"),
+                    ("lfp", "event_pre_onset_phases.parquet"),
+                    ("lfp", "lfp_epoch_band_power.parquet"),
+                    ("lfp", "lfp_state_windows.parquet"),
+                )
+                out_map: dict[str, str] = {}
+                for attr_nm, fname_d in tracked_rels:
+                    fp_d = getattr(lay_obj, attr_nm) / fname_d
+                    if fp_d.is_file():
+                        out_map[f"{attr_nm}/{fname_d}"] = full_sha256(fp_d)
+                npz_d = lay_obj.lfp / "lfp_trace_1khz.npz"
+                if npz_d.is_file():
+                    st_npz = npz_d.stat()
+                    out_map["lfp/lfp_trace_1khz.npz:stat"] = f"{int(st_npz.st_size)}:{int(st_npz.st_mtime_ns)}"
+                return out_map
 
             def _probe_rec_precheck_cache(rid_r: str) -> tuple[bool, dict[str, float] | None, dict[str, float] | None]:
                 exp_state = expected_rec_states.get(rid_r)
@@ -536,15 +580,46 @@ def register_project_commands(app: typer.Typer) -> None:
                 )
                 n_lfp_ch_cached = int(rec_extra.get("n_lfp_ref_channels", 1))
                 expect_bp_file = bool(rec_extra.get("has_lfp_band_power", n_lfp_ch_cached > 0))
+                cur_seed = int(cfg.get("project", {}).get("random_seed", 1729))
+                seed_ok = int(rec_extra.get("random_seed", 1729)) == cur_seed
+                band_ver_ok = (
+                    str(rec_extra.get("lfp_band_algorithm_version", LFP_BAND_ALGORITHM_VERSION)) == str(LFP_BAND_ALGORITHM_VERSION)
+                    and str(rec_extra.get("lfp_band_integration_algorithm", LFP_BAND_INTEGRATION_ALGORITHM)) == str(LFP_BAND_INTEGRATION_ALGORITHM)
+                )
+                derived_shas_ok = (
+                    "derived_outputs_sha256" not in rec_extra
+                    or _snapshot_precheck_derived_shas(lay_r) == rec_extra["derived_outputs_sha256"]
+                )
+                phases_ok = (
+                    "has_event_pre_onset_phases" not in rec_extra
+                    or (lay_r.lfp / "event_pre_onset_phases.parquet").is_file() == bool(rec_extra["has_event_pre_onset_phases"])
+                )
+                ep_bp_ok = (
+                    "has_epoch_band_power" not in rec_extra
+                    or (lay_r.lfp / "lfp_epoch_band_power.parquet").is_file() == bool(rec_extra["has_epoch_band_power"])
+                )
+                sep_lfp_ok = (
+                    not bool(rec_extra.get("has_separate_lfp", False))
+                    or (lay_r.artifacts / "lfp_channel_qc_effective.parquet").is_file()
+                )
                 is_valid = bool(
                     isinstance(rec_mf, dict)
+                    and seed_ok
+                    and band_ver_ok
                     and all(rec_extra.get(k_e) == v_e for k_e, v_e in exp_state.items())
                     and isinstance(cached_rates, dict)
                     and "wbc_sampling_rate_hz" in cached_rates
                     and isinstance(cached_cov, dict)
+                    and (lay_r.qc / "qc_summary.json").is_file()
+                    and (lay_r.artifacts / EFFECTIVE_CHANNEL_QC_NAME).is_file()
                     and (lay_r.artifacts / "bad_intervals.parquet").is_file()
+                    and (lay_r.drift_audit / "drift_audit_summary.json").is_file()
                     and ((not expect_bp_file) or (lay_r.lfp / "lfp_band_power.parquet").is_file())
                     and ((not needs_trace_file) or n_lfp_ch_cached == 0 or (lay_r.lfp / "lfp_trace_1khz.npz").is_file())
+                    and phases_ok
+                    and ep_bp_ok
+                    and sep_lfp_ok
+                    and derived_shas_ok
                 )
                 return is_valid, (dict(cached_rates) if is_valid else None), (dict(cached_cov) if is_valid else None)
 
@@ -562,10 +637,12 @@ def register_project_commands(app: typer.Typer) -> None:
                     "effective_qc_drift_config_sha256": eff_qd_sha,
                     "lfp_rereference_mode": reref_mode_cfg,
                     "allow_rereference_nonnative_input": bool(hw_cfg.get("allow_rereference_nonnative_input", False)),
+                    "allow_cross_region_reference": allow_cross_reg_lfp,
                     "lfp_persist_decimated_trace": persist_trace_cfg,
                     "source_binding": r_bind_map.get(rid_r),
                     "events_slice_sha256": _slice_sha(ev_df, rid_r),
                     "epochs_slice_sha256": _slice_sha(ep_df, rid_r),
+                    "regions_slice_sha256": _regions_sha(reg_df_pre, rid_r),
                     "geometry_sha256": geom_sha,
                 }
                 is_valid_cache, cached_rates_r, cached_cov_r = _probe_rec_precheck_cache(rid_r)
@@ -580,10 +657,11 @@ def register_project_commands(app: typer.Typer) -> None:
                 if selected_rids is None or str(row["recording_id"]).strip() in selected_rids
             ]
 
+            eff_skip_completed = bool(skip_completed and not force)
             # Invalidate existing precheck seal under the commit lock ONLY when at least one target
             # recording will actually be recomputed!
             will_recompute_any = any(
-                not (skip_completed and rec_cache_valid.get(str(r["recording_id"]).strip(), False))
+                not (eff_skip_completed and rec_cache_valid.get(str(r["recording_id"]).strip(), False))
                 for r in target_rec_rows
             )
             if will_recompute_any:
@@ -595,24 +673,29 @@ def register_project_commands(app: typer.Typer) -> None:
             for row in target_rec_rows:
                 rid = str(row["recording_id"]).strip()
                 lay = RecordingLayout(deriv, rid, sorting_mode=mode, sorter=sorter)
-                if skip_completed and rec_cache_valid.get(rid, False):
+                if eff_skip_completed and rec_cache_valid.get(rid, False):
+                    typer.echo(f"  [{rid}] reusing fresh precheck cache (pass --force to recompute)")
                     continue
                 wbc_rec = _open_row_stream(row, "WBC", base_dir=ctx["project_dir"])
                 actual_stream_rates[rid] = {"wbc_sampling_rate_hz": float(wbc_rec.get_sampling_frequency())}
                 qc_init, qc_sum = compute_channel_qc(wbc_rec, recording_id=rid, stream_domain="WBC", qc_cfg=eff_qc_cfg)
 
                 # Fail closed if any declared event lies outside [0, measured duration_s]
+                wbc_sf = float(wbc_rec.get_sampling_frequency())
                 wbc_dur_s = float(qc_sum.get("duration_s", 0.0))
+                # Absorb 4-decimal workbook duration_s rounding (<=50 us) and 1-sample drift while
+                # still failing closed on genuinely out-of-bounds timestamps (>100 us past end).
+                end_round_tol_s = max(1.0 / max(wbc_sf, 1.0) + 1e-6, 1.0e-4)
                 if not ev_df.empty and wbc_dur_s > 0.0 and {"recording_id", "event_time_s"} <= set(ev_df.columns):
                     rec_ev_chk = ev_df.loc[ev_df["recording_id"].astype(str).str.strip() == rid]
                     if not rec_ev_chk.empty:
                         ev_ts_chk = pd.to_numeric(rec_ev_chk["event_time_s"], errors="coerce").to_numpy(float)
-                        bad_ev_m = (~np.isfinite(ev_ts_chk)) | (ev_ts_chk < 0.0) | (ev_ts_chk > wbc_dur_s + 1e-6)
+                        bad_ev_m = (~np.isfinite(ev_ts_chk)) | (ev_ts_chk < 0.0) | (ev_ts_chk > wbc_dur_s + end_round_tol_s)
                         if np.any(bad_ev_m):
                             bad_vals = [float(x) for x in ev_ts_chk[bad_ev_m][:5]]
                             raise ValueError(
                                 f"Out-of-bounds event timestamp(s) for recording {rid!r}: {bad_vals} s "
-                                f"exceed measured recording duration [0.0, {wbc_dur_s:.4f}] s."
+                                f"exceed measured recording duration [0.0, {wbc_dur_s:.6f}] s."
                             )
 
                 # Fail closed if any declared epoch extends outside [0, measured duration_s]
@@ -620,7 +703,8 @@ def register_project_commands(app: typer.Typer) -> None:
                     ep_s_col = "start_s" if "start_s" in ep_df.columns else ("epoch_start_sec" if "epoch_start_sec" in ep_df.columns else None)
                     ep_e_col = "stop_s" if "stop_s" in ep_df.columns else ("epoch_stop_sec" if "epoch_stop_sec" in ep_df.columns else None)
                     if ep_s_col is not None and ep_e_col is not None:
-                        rec_ep_chk = ep_df.loc[ep_df["recording_id"].astype(str).str.strip() == rid]
+                        rec_ep_mask = ep_df["recording_id"].astype(str).str.strip() == rid
+                        rec_ep_chk = ep_df.loc[rec_ep_mask]
                         if not rec_ep_chk.empty:
                             ep_starts = pd.to_numeric(rec_ep_chk[ep_s_col], errors="coerce").to_numpy(float)
                             ep_stops = pd.to_numeric(rec_ep_chk[ep_e_col], errors="coerce").to_numpy(float)
@@ -629,7 +713,7 @@ def register_project_commands(app: typer.Typer) -> None:
                                 | (~np.isfinite(ep_stops))
                                 | (ep_starts < 0.0)
                                 | (ep_stops <= ep_starts)
-                                | (ep_stops > wbc_dur_s + 1e-6)
+                                | (ep_stops > wbc_dur_s + end_round_tol_s)
                             )
                             if np.any(bad_ep_m):
                                 bad_wins = [
@@ -638,8 +722,11 @@ def register_project_commands(app: typer.Typer) -> None:
                                 ]
                                 raise ValueError(
                                     f"Out-of-bounds epoch window(s) for recording {rid!r}: {bad_wins} s "
-                                    f"exceed measured recording duration [0.0, {wbc_dur_s:.4f}] s."
+                                    f"exceed measured recording duration [0.0, {wbc_dur_s:.6f}] s."
                                 )
+                            clamp_m = np.isfinite(ep_stops) & (ep_stops > wbc_dur_s) & (ep_stops <= wbc_dur_s + end_round_tol_s)
+                            if np.any(clamp_m):
+                                ep_df.loc[rec_ep_chk.index[clamp_m], ep_e_col] = wbc_dur_s
 
                 qc_eff, bad_df, art_sum = scan_artifacts_closed_loop(
                     wbc_rec, qc_init, recording_id=rid, stream_domain="WBC", qc_cfg=eff_qc_cfg
@@ -781,6 +868,7 @@ def register_project_commands(app: typer.Typer) -> None:
                         min_settle_factor=float(cfg["lfp"].get("notch_min_settle_factor", 3.0)),
                     )
 
+                lfp_src_domain_rec = "LFP" if has_separate_lfp else "WBC"
                 lfp_in_ref = (_clean_opt_str(row.get("lfp_input_reference")) or "unknown").lower()
                 validate_input_reference_status(
                     lfp_in_ref,
@@ -795,14 +883,38 @@ def register_project_commands(app: typer.Typer) -> None:
                     geometry_df=gdf_pre,
                     lfp_input_reference=lfp_in_ref,
                     recording_id=rid,
+                    regions_df=reg_df_pre,
+                    lfp_source_domain=lfp_src_domain_rec,
+                    allow_cross_region_reference=allow_cross_reg_lfp,
                 )
                 if lfp_arr_ref is not lfp_arr:
                     del lfp_arr
                 _, _, const_map_ref, _, _ = _plan_lfp_spatial_rereference(
-                    lfp_usable_ids, mode=reref_mode_cfg, geometry_df=gdf_pre, recording_id=rid
+                    lfp_usable_ids,
+                    mode=reref_mode_cfg,
+                    geometry_df=gdf_pre,
+                    recording_id=rid,
+                    regions_df=reg_df_pre,
+                    lfp_source_domain=lfp_src_domain_rec,
+                    allow_cross_region_reference=allow_cross_reg_lfp,
                 )
                 if reref_mode_cfg in {"car", "cmr"}:
-                    spans_by_ch_ref = {ch: common_clean for ch in lfp_ref_ids}
+                    spans_by_ch_ref = {}
+                    grp_span_cache: dict[tuple[str, ...], list[tuple[float, float]]] = {}
+                    for ch in lfp_ref_ids:
+                        parts = const_map_ref.get(ch) or lfp_usable_ids
+                        p_key = tuple(parts)
+                        if p_key not in grp_span_cache:
+                            if len(parts) == len(lfp_usable_ids) and set(parts) == set(lfp_usable_ids):
+                                grp_span_cache[p_key] = common_clean
+                            elif parts:
+                                sp_cur = spans_by_ch.get(parts[0], [])
+                                for p_part in parts[1:]:
+                                    sp_cur = intersect_intervals(sp_cur, spans_by_ch.get(p_part, []))
+                                grp_span_cache[p_key] = sp_cur
+                            else:
+                                grp_span_cache[p_key] = common_clean
+                        spans_by_ch_ref[ch] = grp_span_cache[p_key]
                 elif reref_mode_cfg in {"bipolar_adjacent", "local_laplacian_1d"}:
                     spans_by_ch_ref = {}
                     known_lfp_df = pd.DataFrame({"channel_id": lfp_usable_ids})
@@ -814,6 +926,9 @@ def register_project_commands(app: typer.Typer) -> None:
                             all_lfp_channels=lfp_usable_ids,
                             geometry_df=gdf_pre,
                             recording_id=rid,
+                            regions_df=reg_df_pre,
+                            lfp_source_domain=lfp_src_domain_rec,
+                            allow_cross_region_reference=allow_cross_reg_lfp,
                         )
                         if len(parts) >= 2:
                             sp_cur = spans_by_ch.get(parts[0], [])
@@ -886,12 +1001,16 @@ def register_project_commands(app: typer.Typer) -> None:
                         geometry_df=gdf_pre,
                         lfp_input_reference=lfp_in_ref,
                         recording_id=rid,
+                        regions_df=reg_df_pre,
+                        lfp_source_domain=lfp_src_domain_rec,
+                        allow_cross_region_reference=allow_cross_reg_lfp,
                     )
                     del causal_raw_arr
-                    if reref_mode_cfg in {"bipolar_adjacent", "local_laplacian_1d"}:
+                    if reref_mode_cfg in {"bipolar_adjacent", "local_laplacian_1d", "car", "cmr"}:
                         known_c_df = pd.DataFrame({"channel_id": lfp_usable_ids})
                         c_idx_map = {str(c): idx_c for idx_c, c in enumerate(lfp_usable_ids)}
                         nf_cols = []
+                        grp_nf_cache: dict[tuple[int, ...], np.ndarray] = {}
                         for b_id in causal_ref_ids:
                             parts = const_map_ref.get(b_id) or _resolve_lfp_mask_constituents(
                                 b_id,
@@ -900,19 +1019,18 @@ def register_project_commands(app: typer.Typer) -> None:
                                 all_lfp_channels=lfp_usable_ids,
                                 geometry_df=gdf_pre,
                                 recording_id=rid,
+                                regions_df=reg_df_pre,
+                                lfp_source_domain=lfp_src_domain_rec,
+                                allow_cross_region_reference=allow_cross_reg_lfp,
                             )
-                            valid_idxs = [c_idx_map[p] for p in parts if p in c_idx_map]
+                            valid_idxs = tuple(c_idx_map[p] for p in parts if p in c_idx_map)
                             if valid_idxs:
-                                col_nf = causal_nf_raw[:, valid_idxs[0]].copy()
-                                for vi in valid_idxs[1:]:
-                                    col_nf |= causal_nf_raw[:, vi]
-                                nf_cols.append(col_nf)
+                                if valid_idxs not in grp_nf_cache:
+                                    grp_nf_cache[valid_idxs] = np.any(causal_nf_raw[:, list(valid_idxs)], axis=1)
+                                nf_cols.append(grp_nf_cache[valid_idxs])
                             else:
                                 nf_cols.append(np.any(causal_nf_raw, axis=1))
                         causal_nf_ref = np.column_stack(nf_cols) if nf_cols else np.empty((causal_ref_arr.shape[0], 0), dtype=bool)
-                    elif reref_mode_cfg in {"car", "cmr"}:
-                        any_nf = np.any(causal_nf_raw, axis=1, keepdims=True)
-                        causal_nf_ref = np.broadcast_to(any_nf, causal_ref_arr.shape).copy()
                     else:
                         causal_nf_ref = causal_nf_raw
                     del causal_nf_raw
@@ -935,6 +1053,7 @@ def register_project_commands(app: typer.Typer) -> None:
                         channel_ids=np.asarray(lfp_ref_ids, dtype=str),
                         start_time_s=np.float64(lfp_offset_s),
                         rereference_mode=np.asarray(reref_mode_cfg),
+                        allow_cross_region_reference=np.bool_(allow_cross_reg_lfp),
                         notch_mode=np.asarray(notch_mode_norm),
                         fixed_notches_hz=np.asarray(causal_fixed_notches, dtype=np.float64),
                         auto_notch_candidates_hz=np.asarray(causal_auto_cands, dtype=np.float64),
@@ -1014,10 +1133,12 @@ def register_project_commands(app: typer.Typer) -> None:
                     auto_notch_candidates_hz=causal_auto_cands,
                     stream_start_time_s=lfp_offset_s,
                     causal_qc_cfg=eff_qc_cfg,
-                    causal_stream_domain="LFP" if has_separate_lfp else "WBC",
+                    causal_stream_domain=lfp_src_domain_rec,
                     rereference_mode=reref_mode_cfg,
                     geometry_df=gdf_pre,
                     lfp_input_reference=lfp_in_ref,
+                    regions_df=reg_df_pre,
+                    allow_cross_region_reference=allow_cross_reg_lfp,
                 )
                 for stem, tbl in (
                     ("lfp_band_power", bp_df),
@@ -1040,8 +1161,15 @@ def register_project_commands(app: typer.Typer) -> None:
                     config={"qc": eff_qc_cfg, "drift_audit": eff_drift_cfg, "lfp": cfg["lfp"]},
                     extra={
                         **expected_rec_states[rid],
+                        "random_seed": int(cfg.get("project", {}).get("random_seed", 1729)),
+                        "lfp_band_algorithm_version": LFP_BAND_ALGORITHM_VERSION,
+                        "lfp_band_integration_algorithm": LFP_BAND_INTEGRATION_ALGORITHM,
                         "n_lfp_ref_channels": int(len(lfp_ref_ids)),
                         "has_lfp_band_power": bool(not bp_df.empty),
+                        "has_event_pre_onset_phases": bool(not ph_df.empty),
+                        "has_epoch_band_power": bool(not ep_bp_df.empty),
+                        "has_separate_lfp": bool(has_separate_lfp),
+                        "derived_outputs_sha256": _snapshot_precheck_derived_shas(lay),
                         "actual_stream_rates": dict(actual_stream_rates[rid]),
                         "lfp_stream_coverage": dict(lfp_stream_coverage[rid]),
                     },
@@ -1100,6 +1228,7 @@ def register_project_commands(app: typer.Typer) -> None:
                             "lfp_band_algorithm_version": LFP_BAND_ALGORITHM_VERSION,
                             "lfp_band_integration_algorithm": LFP_BAND_INTEGRATION_ALGORITHM,
                             "lfp_rereference_mode": reref_mode_cfg,
+                            "allow_cross_region_reference": allow_cross_reg_lfp,
                             "experiment_sheet_sha256": sheet_sha_at_compile,
                             "qc_lfp_config_sha256": canonical_json_sha256({"qc": cfg["qc"], "lfp": cfg["lfp"]}),
                             "effective_qc_drift_config_sha256": eff_qd_sha,
@@ -1113,7 +1242,8 @@ def register_project_commands(app: typer.Typer) -> None:
                     _update_state(ctx["project_dir"], locked_dir=deriv, phase="precheck_partial", qc_report_html=str(qc_html))
                     typer.echo(
                         f"Subset precheck finished for {sorted(selected_rids or [])}. "
-                        f"Run full `ephys precheck {ctx['project_dir']}` across all recordings before `ephys upstream`/`ephys resume`. "
+                        f"Run full `ephys precheck {ctx['project_dir']} --skip-completed` across all recordings before `ephys upstream`/`ephys resume` "
+                        f"(fresh recordings are reused automatically; pass `--force` to recompute). "
                         f"Partial QC report: {qc_html}"
                     )
         finally:
@@ -1125,7 +1255,8 @@ def register_project_commands(app: typer.Typer) -> None:
         project: Annotated[Path, typer.Argument(help="Project folder.")],
         config: Annotated[Path | None, typer.Option("--config", "-c")] = None,
         recording_id: Annotated[list[str] | None, typer.Option("--recording-id", help="Optional recording ID(s) to sort (repeatable).")] = None,
-        skip_completed: Annotated[bool, typer.Option("--skip-completed", help="Skip recordings whose sorting manifest and review outputs are already fresh.")] = False,
+        skip_completed: Annotated[bool, typer.Option("--skip-completed/--no-skip-completed", help="Reuse per-recording sorting and review outputs whose provenance manifest is fresh.")] = True,
+        force: Annotated[bool, typer.Option("--force", "-f", help="Force re-sorting of target recordings even when fresh cached outputs exist.")] = False,
     ) -> None:
         """Run masked spike sorting, extract waveforms, and export `unit_review.html` (STOPS for human review)."""
         ctx = _resolve_context(project, config_override=config, require_config=True)
@@ -1243,10 +1374,14 @@ def register_project_commands(app: typer.Typer) -> None:
 
             geom_xy_rec = _geom_xy_for_recording(rid)
 
+            eff_skip_up = bool(skip_completed and not force)
             if (
-                skip_completed
+                eff_skip_up
                 and sort_mf_p.is_file()
                 and rev_html_p.is_file()
+                and (lay.sorting / AUTOMATIC_METRICS_NAME).is_file()
+                and (lay.sorting / "waveform_templates.parquet").is_file()
+                and (lay.review / "curation_overrides_template.csv").is_file()
                 and not stale_manifest_inputs(sort_mf_p)
             ):
                 sort_mf = read_run_manifest(sort_mf_p)
@@ -1281,6 +1416,7 @@ def register_project_commands(app: typer.Typer) -> None:
                     and str(sort_extra.get("curation_policy_sha256") or "") == expected_cur_sha
                     and rev_fresh
                 ):
+                    typer.echo(f"  [{rid}] reusing fresh sorting cache (pass --force to recompute)")
                     review_pages.append(str(rev_html_p))
                     continue
 
@@ -1334,7 +1470,10 @@ def register_project_commands(app: typer.Typer) -> None:
         typer.echo(f"  Unified Cohort Review (recommended): {cohort_html}")
         for p in review_pages:
             typer.echo(f"  Per-recording Review: {p}")
-        typer.echo(f"After exporting curation_overrides.csv, run: ephys resume {ctx['project_dir']} --review-csv <CSV_OR_DIR>")
+        typer.echo(
+            f"After exporting curation_overrides.csv (valid decision values: 'retain' or 'excluded', or 'confirm_empty' for empty cohorts), "
+            f"run: ephys resume {ctx['project_dir']} --review-csv <CSV_OR_DIR>"
+        )
 
     @app.command("resume", rich_help_panel=PROJECT_PANEL)
     def resume_cmd(

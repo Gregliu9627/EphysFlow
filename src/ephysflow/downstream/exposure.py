@@ -132,6 +132,9 @@ class ExposureClock:
         lfp_channel_ids: Sequence[str] | None = None,
         geometry_df: pd.DataFrame | None = None,
         mask_domain: str | None = None,
+        regions_df: pd.DataFrame | None = None,
+        lfp_source_domain: str = "WBC",
+        allow_cross_region_reference: bool = False,
     ) -> None:
         if not np.isfinite(total_duration_s) or total_duration_s <= 0:
             raise ValueError(f"total_duration_s must be positive and finite; got {total_duration_s!r}")
@@ -146,6 +149,9 @@ class ExposureClock:
         self._lfp_rereference_mode = str(lfp_rereference_mode or "none").strip().lower()
         self._lfp_channel_ids = [str(c) for c in lfp_channel_ids] if lfp_channel_ids is not None else None
         self._geometry_df = geometry_df.copy() if geometry_df is not None else None
+        self._regions_df = regions_df.copy() if regions_df is not None else None
+        self._lfp_source_domain = str(lfp_source_domain or "WBC").strip().upper()
+        self._allow_cross_region_reference = bool(allow_cross_region_reference)
         clip_start = min(0.0, self.active_start_s)
         clip_stop = max(self.total_duration_s, self.active_stop_s)
         self.excluded_intervals = domain_masks_for_recording(
@@ -317,6 +323,14 @@ class ExposureClock:
                 except Exception:
                     pass
         geom_df_b = getattr(bundle, "geometry", None)
+        reg_df_b = getattr(bundle, "regions", None)
+        allow_cr_b = False
+        if isinstance(lock_payload, Mapping) and "allow_cross_region_reference" in lock_payload:
+            allow_cr_b = bool(lock_payload.get("allow_cross_region_reference", False))
+        else:
+            hw_meta_cr = getattr(bundle, "hardware_topology", None)
+            if isinstance(hw_meta_cr, Mapping):
+                allow_cr_b = bool(hw_meta_cr.get("allow_cross_region_reference", False))
         return cls(
             recording_id=recording_id,
             total_duration_s=bundle.recording_duration_s(recording_id),
@@ -330,6 +344,9 @@ class ExposureClock:
             lfp_channel_ids=lfp_ch_list,
             geometry_df=geom_df_b,
             mask_domain=eff_mask_domain,
+            regions_df=reg_df_b,
+            lfp_source_domain=lfp_src_dom,
+            allow_cross_region_reference=allow_cr_b,
         )
 
     def clean_spans(
@@ -380,6 +397,9 @@ class ExposureClock:
                         all_lfp_channels=self._lfp_channel_ids,
                         geometry_df=self._geometry_df,
                         recording_id=self.recording_id,
+                        regions_df=self._regions_df,
+                        lfp_source_domain=self._lfp_source_domain,
+                        allow_cross_region_reference=self._allow_cross_region_reference,
                     )
                     ch_excl = domain_masks_for_recording(
                         self._bad_intervals,

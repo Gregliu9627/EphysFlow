@@ -57,6 +57,9 @@ def _resolve_lfp_mask_constituents(
     all_lfp_channels: Sequence[str] | None = None,
     geometry_df: pd.DataFrame | None = None,
     recording_id: str | None = None,
+    regions_df: pd.DataFrame | None = None,
+    lfp_source_domain: str = "WBC",
+    allow_cross_region_reference: bool = False,
 ) -> list[str]:
     """Resolve unipolar constituent channel ID(s) for LFP mask queries across bipolar, 1D-Laplacian, CAR, and CMR."""
     ch_s = str(ch).strip()
@@ -67,7 +70,13 @@ def _resolve_lfp_mask_constituents(
         from ..lfp import _plan_lfp_spatial_rereference
 
         _, _, const_map, _, _ = _plan_lfp_spatial_rereference(
-            list(all_lfp_channels), mode=reref_norm, geometry_df=geometry_df, recording_id=recording_id
+            list(all_lfp_channels),
+            mode=reref_norm,
+            geometry_df=geometry_df,
+            recording_id=recording_id,
+            regions_df=regions_df,
+            lfp_source_domain=lfp_source_domain,
+            allow_cross_region_reference=allow_cross_region_reference,
         )
         if ch_s in const_map and const_map[ch_s]:
             return list(const_map[ch_s])
@@ -630,6 +639,13 @@ class CanonicalEphysBundle:
 
     def lfp_traces(self, recording_id: str) -> dict[str, Any] | None:
         """Load locked decimated (~1 kHz) LFP traces (`lfp_trace_1khz.npz`) when persisted by `ephys precheck`."""
+        from collections import OrderedDict
+
+        rid_k = str(recording_id)
+        cache = getattr(self, "_lfp_traces_cache", None)
+        if isinstance(cache, OrderedDict) and rid_k in cache:
+            cache.move_to_end(rid_k)
+            return dict(cache[rid_k])
         p = self._artifact_path(recording_id, "lfp_trace_1khz")
         if p is None or not p.is_file():
             return None
@@ -643,12 +659,18 @@ class CanonicalEphysBundle:
                 if "rereference_mode" in npz
                 else str(self.lock_payload.get("lfp_rereference_mode", "none"))
             )
+            allow_cr = (
+                bool(np.asarray(npz["allow_cross_region_reference"]).reshape(-1)[0])
+                if "allow_cross_region_reference" in npz
+                else bool(self.lock_payload.get("allow_cross_region_reference", False))
+            )
             out: dict[str, Any] = {
                 "traces_uV": traces,
                 "fs_hz": fs_hz,
                 "channel_ids": ch_ids,
                 "start_time_s": t0,
                 "rereference_mode": reref,
+                "allow_cross_region_reference": allow_cr,
             }
             if "causal_traces_uV" in npz:
                 out["causal_traces_uV"] = np.asarray(npz["causal_traces_uV"], dtype=np.float32)
@@ -661,7 +683,17 @@ class CanonicalEphysBundle:
                 out["auto_notch_candidates_hz"] = [float(x) for x in np.asarray(npz["auto_notch_candidates_hz"]).reshape(-1).tolist()] if "auto_notch_candidates_hz" in npz else []
                 if "causal_nonfinite_mask" in npz:
                     out["causal_nonfinite_mask"] = np.asarray(npz["causal_nonfinite_mask"], dtype=bool)
-        return out
+        for v_arr in out.values():
+            if isinstance(v_arr, np.ndarray):
+                v_arr.setflags(write=False)
+        if not isinstance(cache, OrderedDict):
+            cache = OrderedDict()
+            self._lfp_traces_cache = cache
+        cache[rid_k] = out
+        cache.move_to_end(rid_k)
+        while len(cache) > 2:
+            cache.popitem(last=False)
+        return dict(out)
 
     def lfp_epoch_band_power(self, recording_id: str) -> pd.DataFrame | None:
         p = self._artifact_path(recording_id, "lfp_epoch_band_power")
@@ -765,9 +797,11 @@ class CanonicalEphysBundle:
             return pd.DataFrame(rows_nan, columns=cols)
 
         bad_df = self.bad_intervals(rid)
-        lfp_dom = "LFP" if self.lfp_source_domain(rid) == "LFP" else "JOINT"
+        lfp_src_dom = self.lfp_source_domain(rid)
+        lfp_dom = "LFP" if lfp_src_dom == "LFP" else "JOINT"
         pad_s = float(self.lock_payload.get("qc_mask_padding_sec", 0.5))
         reref_lfp_m = str(lfp_obj.get("rereference_mode", "none") or "none")
+        allow_cr_lfp = bool(lfp_obj.get("allow_cross_region_reference", self.lock_payload.get("allow_cross_region_reference", False)))
         causal_spans_by_ch: dict[str, list[tuple[float, float]]] = {}
         if not has_causal:
             for ch in ch_ids:
@@ -778,6 +812,9 @@ class CanonicalEphysBundle:
                     all_lfp_channels=ch_ids,
                     geometry_df=self.geometry,
                     recording_id=rid,
+                    regions_df=self.regions,
+                    lfp_source_domain=lfp_src_dom,
+                    allow_cross_region_reference=allow_cr_lfp,
                 )
                 raw_masks = domain_masks_for_recording(
                     bad_df,
@@ -793,21 +830,23 @@ class CanonicalEphysBundle:
 
         rows: list[dict[str, Any]] = []
         # Propagate causal 1 kHz artifact flags across spatially coupled contacts under CAR/CMR/local_laplacian_1d
-        # so an artifact on one contact that leaks attenuated (< 7 SD) into neighbors still masks neighbor phases!
+        # strictly within each reference group (region-isolated when Regions is populated!)
         reref_norm = reref_lfp_m.strip().lower()
         causal_const_map: dict[str, list[str]] | None = None
         causal_ch_to_idx: dict[str, int] = {str(c): idx_c for idx_c, c in enumerate(ch_ids)}
         if has_causal and reref_norm in {"car", "cmr", "local_laplacian_1d"}:
-            if reref_norm in {"car", "cmr"}:
-                all_ch_s = [str(c) for c in ch_ids]
-                causal_const_map = {c: all_ch_s for c in all_ch_s}
-            else:
-                from ..lfp import _plan_lfp_spatial_rereference
+            from ..lfp import _plan_lfp_spatial_rereference
 
-                _, _, planned_cm, _, _ = _plan_lfp_spatial_rereference(
-                    ch_ids, mode=reref_norm, geometry_df=self.geometry, recording_id=rid
-                )
-                causal_const_map = planned_cm
+            _, _, planned_cm, _, _ = _plan_lfp_spatial_rereference(
+                ch_ids,
+                mode=reref_norm,
+                geometry_df=self.geometry,
+                recording_id=rid,
+                regions_df=self.regions,
+                lfp_source_domain=lfp_src_dom,
+                allow_cross_region_reference=allow_cr_lfp,
+            )
+            causal_const_map = planned_cm
         # Precompute nominal pre-onset window length for causal 1 kHz artifact gating
         numtaps_est = int(round(float(filter_cycles) * sf / lo_hz)) | 1
         n_notches_est = max(1, len(fixed_notches)) if fixed_notches else (1 if auto_cands else 0)
@@ -918,8 +957,10 @@ class CanonicalEphysBundle:
         t0_off = float(lfp_obj["start_time_s"])
         dur_s = traces.shape[0] / sf if (sf > 0.0 and traces.ndim == 2) else 0.0
         bad_df = self.bad_intervals(rid)
-        lfp_dom = "LFP" if self.lfp_source_domain(rid) == "LFP" else "JOINT"
+        lfp_src_dom_ppc = self.lfp_source_domain(rid)
+        lfp_dom = "LFP" if lfp_src_dom_ppc == "LFP" else "JOINT"
         reref_lfp_m = str(lfp_obj.get("rereference_mode", "none") or "none")
+        allow_cr_ppc = bool(lfp_obj.get("allow_cross_region_reference", self.lock_payload.get("allow_cross_region_reference", False)))
         pad_s_ppc = float(self.lock_payload.get("qc_mask_padding_sec", 0.5))
         clean_lfp_by_ch: dict[str, list[tuple[float, float]]] = {}
         for ch in ch_ids:
@@ -934,6 +975,9 @@ class CanonicalEphysBundle:
                     all_lfp_channels=ch_ids,
                     geometry_df=self.geometry,
                     recording_id=rid,
+                    regions_df=self.regions,
+                    lfp_source_domain=lfp_src_dom_ppc,
+                    allow_cross_region_reference=allow_cr_ppc,
                 ),
                 pad_s=pad_s_ppc,
                 total_duration_s=t0_off + dur_s,
@@ -1400,9 +1444,15 @@ def freeze_canonical_bundle(
                     if "rereference_mode" in npz
                     else str((pre_manifest.get("extra") or {}).get("lfp_rereference_mode", "none"))
                 )
+                lfp_tr_allow_cr = (
+                    bool(np.asarray(npz["allow_cross_region_reference"]).reshape(-1)[0])
+                    if "allow_cross_region_reference" in npz
+                    else bool((pre_manifest.get("extra") or {}).get("allow_cross_region_reference", False))
+                )
             lfp_tr_dur = lfp_tr.shape[0] / lfp_tr_sf if (lfp_tr_sf > 0.0 and lfp_tr.ndim == 2) else 0.0
             has_sep_lfp_cur = (lay.artifacts / "lfp_channel_qc_effective.parquet").is_file()
             lfp_dom_cur = "LFP" if has_sep_lfp_cur else "JOINT"
+            lfp_src_dom_cur = "LFP" if has_sep_lfp_cur else "WBC"
             pad_s_cur = float(pipe_resolved.get("qc", {}).get("mask_padding_sec", 0.5))
             geom_df_all = geom_df_all_loaded
             clean_lfp_ch = {
@@ -1420,6 +1470,9 @@ def freeze_canonical_bundle(
                             all_lfp_channels=lfp_tr_chs,
                             geometry_df=geom_df_all if not geom_df_all.empty else None,
                             recording_id=rid,
+                            regions_df=reg_df_all if not reg_df_all.empty else None,
+                            lfp_source_domain=lfp_src_dom_cur,
+                            allow_cross_region_reference=lfp_tr_allow_cr,
                         ),
                         pad_s=pad_s_cur,
                         total_duration_s=lfp_tr_t0 + lfp_tr_dur,
@@ -1576,6 +1629,7 @@ def freeze_canonical_bundle(
         "lfp_band_algorithm_version": locked_lfp_ver,
         "lfp_band_integration_algorithm": locked_lfp_alg,
         "lfp_rereference_mode": str(pre_extra.get("lfp_rereference_mode", "none")),
+        "allow_cross_region_reference": bool(pre_extra.get("allow_cross_region_reference", False)),
         "qc_mask_padding_sec": float((pipe_resolved.get("qc") or {}).get("mask_padding_sec", 0.5)),
         "git_commit": pipeline_git_commit(),
         "experimental_design": str(experimental_design),

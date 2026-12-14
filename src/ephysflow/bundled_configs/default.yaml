@@ -1,4 +1,4 @@
-# Default configuration for EphysFlow v2.0.2 (in-vivo electrophysiology)
+# Default configuration for EphysFlow v2.0.3 (in-vivo electrophysiology)
 project:
   random_seed: 1729
   minimum_n_for_test: 6
@@ -10,12 +10,15 @@ qc:
   # DC-removed RMS ratios (conservative mode)
   min_rms_ratio: 0.2
   max_rms_ratio: 5.0
-  # Stationary baseline robust MAD ratios (applied in standard mode when n_channels >= 4)
-  standard_min_robust_rms_ratio: 0.05
+  # Stationary baseline robust MAD ratios (applied in standard mode against non-hum upper-quartile live reference when n_channels >= 4)
+  standard_min_robust_rms_ratio: 0.10
   standard_max_robust_rms_ratio: 12.0
   max_audit_channels: 32
   dead_rms_absolute: null  # optional absolute threshold in native units
+  min_plausible_median_rms_uv: 0.35  # recording-wide sub-uV scale sanity guard (flags mV/V inputs mistakenly read as uV)
   wbc_max_stuck_sample_fraction: 0.10
+  wbc_relative_stuck_min_fraction: 0.05
+  wbc_relative_stuck_multiplier: 10.0
   lfp_max_stuck_sample_fraction: 0.35
   # Closed-loop bad-channel demotion (prevents one unstable contact from blanking shared time)
   closed_loop_max_local_bad_fraction: 0.05
@@ -82,7 +85,7 @@ curation:
   isi_threshold_ms: 2.0
   presence_bin_sec: 60.0
   strict_min_snr: 3.0
-  strict_max_isi_violation_ratio: 0.01
+  strict_max_isi_violation_ratio: 0.20  # Hill et al. (2011) / IBL / Allen strict single-unit ratio (<= 0.20 vs Poisson)
   strict_max_isi_violation_fraction: 0.02
   strict_min_presence_ratio: 0.5
   strict_max_amplitude_cutoff: 0.1
@@ -90,6 +93,7 @@ curation:
   strict_max_l_ratio: 0.2
   usable_min_presence_ratio: 0.5
   usable_max_isi_violation_fraction: 0.1
+  usable_max_isi_violation_ratio: 20.0  # rejects severe multi-unit/noise refractory collisions (>20x Poisson when fraction > strict_max_isi_violation_fraction) while preserving sparse evoked sensory units
   retained_tiers: [strict_sua, usable_responsive]
   max_isolation_channels: 8
 

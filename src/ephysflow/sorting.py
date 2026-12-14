@@ -524,13 +524,19 @@ def _compute_unit_metrics_and_templates(
     pres_bin_s = float(curation_cfg.get("presence_bin_sec", 60.0))
     min_spikes = int(curation_cfg.get("min_spikes", 50))
     strict_min_snr = float(curation_cfg.get("strict_min_snr", 3.0))
-    strict_max_isi = float(curation_cfg.get("strict_max_isi_violation_ratio", 0.01))
+    strict_max_isi = float(curation_cfg.get("strict_max_isi_violation_ratio", 0.20))
     strict_min_pres = float(curation_cfg.get("strict_min_presence_ratio", 0.5))
     strict_max_amp_cutoff = float(curation_cfg.get("strict_max_amplitude_cutoff", 0.1))
     strict_min_iso_dist = float(curation_cfg.get("strict_min_isolation_distance", 20.0))
     strict_max_l_ratio = float(curation_cfg.get("strict_max_l_ratio", 0.2))
     usable_min_pres = float(curation_cfg.get("usable_min_presence_ratio", 0.5))
     usable_max_isi = float(curation_cfg.get("usable_max_isi_violation_fraction", 0.1))
+    raw_usable_max_ratio = curation_cfg.get("usable_max_isi_violation_ratio", 20.0)
+    usable_max_isi_ratio = (
+        float(raw_usable_max_ratio)
+        if (raw_usable_max_ratio is not None and str(raw_usable_max_ratio).strip() != "")
+        else float("inf")
+    )
 
     # Estimate per-channel noise MAD strictly from clean analysis_spans (NEVER from masked intervals!)
     target_noise_frames = min(n_frames, max(1, int(round(10.0 * sf))))
@@ -934,10 +940,16 @@ def _compute_unit_metrics_and_templates(
             and math.isfinite(iso_dist) and iso_dist >= strict_min_iso_dist
             and math.isfinite(l_ratio) and l_ratio <= strict_max_l_ratio
         )
+        passes_usable_isi_ratio = (
+            isi_viol_frac <= strict_max_isi_frac
+            or not math.isfinite(isi_viol_ratio)
+            or isi_viol_ratio <= usable_max_isi_ratio
+        )
         passes_usable = (
             n_sp >= min_spikes
             and math.isfinite(snr) and snr >= max(2.0, strict_min_snr * 0.75)
             and isi_viol_frac <= usable_max_isi
+            and passes_usable_isi_ratio
             and presence_ratio >= usable_min_pres
         )
         if passes_strict:
@@ -1614,10 +1626,15 @@ def sort_recording(
     all_intervals: list[pd.DataFrame] = []
     ref_prov_rows: list[dict[str, Any]] = []
     geom_prov_rows: list[dict[str, Any]] = []
-    # Cache shared population-wide centered+tapered+referenced graphs so multi-job sorting
-    # (e.g. per_channel / tetrode under hardware_group or local_geometry) builds 384-ch graphs ONCE.
+    # Cache shared population-wide centered+tapered+referenced graphs AND (when >1 job shares
+    # the exact same reference population, e.g. per_channel/tetrode under regional CAR/CMR)
+    # materialize the shared binary cache ONCE so we never re-read & re-filter 1+ GB 24x!
     prep_graph_cache: dict[tuple[tuple[str, ...], str], tuple[Any, Any, dict[str, list[str]]]] = {}
+    pop_binary_cache: dict[tuple[tuple[str, ...], str], tuple[Any, Any, dict[str, list[str]]]] = {}
+    pop_order_idx: dict[tuple[tuple[str, ...], str], int] = {}
 
+    job_plans: list[tuple[str, list[str], list[str], dict[str, list[str]], str, tuple[tuple[str, ...], str]]] = []
+    pop_counts: dict[tuple[tuple[str, ...], str], int] = {}
     for job_id, job_channels in sorting_jobs.items():
         # Determine reference population channels for this job
         if spike_ref == "none":
@@ -1675,7 +1692,15 @@ def sort_recording(
                     rg_tag = "+".join(str(cov_id) for cov_id, _ in covering)
             mask_key = f"ref_{rg_tag}__{job_id}"
             pop_key = (tuple(prep_channels), f"ref_{rg_tag}")
+        job_plans.append((job_id, list(job_channels), prep_channels, job_ref_groups, mask_key, pop_key))
+        pop_counts[pop_key] = pop_counts.get(pop_key, 0) + 1
 
+    n_jobs_cfg = max(1, int(sort_cfg.get("n_jobs", 1) or 1))
+    same_sort_wave_branch = bool(
+        sorter_name != "kilosort4" and wf_lo == sp_lo and wf_hi == sp_hi and wf_ftype == sp_ftype and wf_order == sp_order
+    )
+
+    for job_id, job_channels, prep_channels, job_ref_groups, mask_key, pop_key in job_plans:
         # Union masks across full reference preparation population so no bad contact exports artifacts via CAR/CMR
         masked_s = domain_masks_for_recording(
             bad_intervals,
@@ -1697,63 +1722,58 @@ def sort_recording(
         all_intervals.append(iv_df)
         analysis_spans = list(zip(iv_df["analysis_start_s"].tolist(), iv_df["analysis_stop_s"].tolist()))
 
-        if pop_key in prep_graph_cache:
-            sort_ref_rec, wave_ref_rec, nb_map = prep_graph_cache[pop_key]
+        reuse_pop_binary = pop_counts.get(pop_key, 1) > 1
+        saved_pop_sort: Any = None
+        saved_pop_wave: Any = None
+        sort_ref_rec: Any = None
+        wave_ref_rec: Any = None
+
+        if reuse_pop_binary and pop_key in pop_binary_cache:
+            saved_pop_sort, saved_pop_wave, nb_map = pop_binary_cache[pop_key]
         else:
-            prep_rec = sub_rec.select_channels(prep_channels)
-            # Estimate deterministic NaN-safe per-channel median DC baseline strictly from stratified windows
-            # (never letting unmasked NaN dropouts poison `spre.center` into all-NaN -> all-0.0 channels!).
-            med_win_f = min(n_frames, max(64, int(round(2.0 * sf))))
-            med_starts = (
-                [0]
-                if n_frames <= med_win_f
-                else sorted(set(np.linspace(0, n_frames - med_win_f, num=8, dtype=int).tolist()))
-            )
-            med_parts = [
-                np.asarray(
-                    get_traces_in_uV(prep_rec, segment_index=0, start_frame=st_m, end_frame=st_m + med_win_f),
-                    dtype=np.float32,
+            if pop_key in prep_graph_cache:
+                sort_ref_rec, wave_ref_rec, nb_map = prep_graph_cache[pop_key]
+            else:
+                prep_rec = sub_rec.select_channels(prep_channels)
+                # Estimate deterministic NaN-safe per-channel median DC baseline strictly from stratified windows
+                # (never letting unmasked NaN dropouts poison `spre.center` into all-NaN -> all-0.0 channels!).
+                med_win_f = min(n_frames, max(64, int(round(2.0 * sf))))
+                med_starts = (
+                    [0]
+                    if n_frames <= med_win_f
+                    else sorted(set(np.linspace(0, n_frames - med_win_f, num=8, dtype=int).tolist()))
                 )
-                for st_m in med_starts
-            ]
-            med_stack = np.vstack(med_parts) if med_parts else np.zeros((1, len(prep_channels)), dtype=np.float32)
-            dc_med_uV = np.nanmedian(np.where(np.isfinite(med_stack), med_stack, np.nan), axis=0)
-            dc_med_uV = np.where(np.isfinite(dc_med_uV), dc_med_uV, 0.0).astype(np.float32)
-            # Scale to uV, remove NaN-safe DC baseline, replace NaNs with 0, and apply continuous-axis cosine taper BEFORE filtering!
-            tapered = TaperedMaskRecording(
-                prep_rec,
-                masked_intervals_s=masked_s,
-                taper_ms=taper_ms,
-                dc_offset_uV=dc_med_uV,
-            )
+                med_parts = [
+                    np.asarray(
+                        get_traces_in_uV(prep_rec, segment_index=0, start_frame=st_m, end_frame=st_m + med_win_f),
+                        dtype=np.float32,
+                    )
+                    for st_m in med_starts
+                ]
+                med_stack = np.vstack(med_parts) if med_parts else np.zeros((1, len(prep_channels)), dtype=np.float32)
+                dc_med_uV = np.nanmedian(np.where(np.isfinite(med_stack), med_stack, np.nan), axis=0)
+                dc_med_uV = np.where(np.isfinite(dc_med_uV), dc_med_uV, 0.0).astype(np.float32)
+                # Scale to uV, remove NaN-safe DC baseline, replace NaNs with 0, and apply continuous-axis cosine taper BEFORE filtering!
+                tapered = TaperedMaskRecording(
+                    prep_rec,
+                    masked_intervals_s=masked_s,
+                    taper_ms=taper_ms,
+                    dc_offset_uV=dc_med_uV,
+                )
 
-            # Bandpass filter for waveform branch (and MS5 sorting branch) honoring configured filter type & order.
-            # For Kilosort4 + nonlinear CMR, high-pass BEFORE CMR so slow LFP/DC gradients never rank channels!
-            wave_filt = _bandpass(tapered, wf_lo, wf_hi, wf_ftype, wf_order)
-            if sorter_name == "kilosort4":
-                sort_base = _highpass(tapered, sp_lo, sp_ftype, sp_order) if spike_ref == "cmr" else tapered
-            elif wf_lo == sp_lo and wf_hi == sp_hi and wf_ftype == sp_ftype and wf_order == sp_order:
-                sort_base = wave_filt
-            else:
-                sort_base = _bandpass(tapered, sp_lo, sp_hi, sp_ftype, sp_order)
+                # Bandpass filter for waveform branch (and MS5 sorting branch) honoring configured filter type & order.
+                # For Kilosort4 + nonlinear CMR, high-pass BEFORE CMR so slow LFP/DC gradients never rank channels!
+                wave_filt = _bandpass(tapered, wf_lo, wf_hi, wf_ftype, wf_order)
+                if sorter_name == "kilosort4":
+                    sort_base = _highpass(tapered, sp_lo, sp_ftype, sp_order) if spike_ref == "cmr" else tapered
+                elif wf_lo == sp_lo and wf_hi == sp_hi and wf_ftype == sp_ftype and wf_order == sp_order:
+                    sort_base = wave_filt
+                else:
+                    sort_base = _bandpass(tapered, sp_lo, sp_hi, sp_ftype, sp_order)
 
-            # Apply explicit CAR/CMR lazily BEFORE splitting into sorting job
-            sort_ref_rec, nb_map = apply_explicit_reference(
-                sort_base,
-                method=spike_ref,
-                scope=ref_scope,
-                reference_groups=job_ref_groups,
-                geometry_xy=geometry_xy,
-                local_radius_um=(float(local_radius[0]), float(local_radius[1])),
-                insufficient_neighbor_policy=insuff_policy,
-                region_by_channel=region_by_channel,
-                allow_cross_region_reference=allow_cross_reg,
-            )
-            if sort_base is wave_filt:
-                wave_ref_rec = sort_ref_rec
-            else:
-                wave_ref_rec, _ = apply_explicit_reference(
-                    wave_filt,
+                # Apply explicit CAR/CMR lazily BEFORE splitting into sorting job
+                sort_ref_rec, nb_map = apply_explicit_reference(
+                    sort_base,
                     method=spike_ref,
                     scope=ref_scope,
                     reference_groups=job_ref_groups,
@@ -1763,16 +1783,49 @@ def sort_recording(
                     region_by_channel=region_by_channel,
                     allow_cross_region_reference=allow_cross_reg,
                 )
-            prep_graph_cache[pop_key] = (sort_ref_rec, wave_ref_rec, nb_map)
+                if sort_base is wave_filt:
+                    wave_ref_rec = sort_ref_rec
+                else:
+                    wave_ref_rec, _ = apply_explicit_reference(
+                        wave_filt,
+                        method=spike_ref,
+                        scope=ref_scope,
+                        reference_groups=job_ref_groups,
+                        geometry_xy=geometry_xy,
+                        local_radius_um=(float(local_radius[0]), float(local_radius[1])),
+                        insufficient_neighbor_policy=insuff_policy,
+                        region_by_channel=region_by_channel,
+                        allow_cross_region_reference=allow_cross_reg,
+                    )
+                prep_graph_cache[pop_key] = (sort_ref_rec, wave_ref_rec, nb_map)
 
-        # Slice to the sorting job's contacts
-        job_sort_rec = sort_ref_rec.select_channels(job_channels)
-        job_wave_rec = wave_ref_rec.select_channels(job_channels)
+            if reuse_pop_binary:
+                pop_idx = len(pop_order_idx) + 1
+                pop_order_idx[pop_key] = pop_idx
+                pop_dir = prepared_wbc_dir / f"pop_{pop_idx:02d}_{safe_slug(pop_key[1])}"
+                if pop_dir.exists():
+                    shutil.rmtree(pop_dir)
+                saved_pop_wave = wave_ref_rec.save(
+                    format="binary",
+                    folder=pop_dir / "wave",
+                    n_jobs=n_jobs_cfg,
+                    chunk_duration="1s",
+                    progress_bar=False,
+                )
+                if same_sort_wave_branch:
+                    saved_pop_sort = saved_pop_wave
+                else:
+                    saved_pop_sort = sort_ref_rec.save(
+                        format="binary",
+                        folder=pop_dir / "sort",
+                        n_jobs=n_jobs_cfg,
+                        chunk_duration="1s",
+                        progress_bar=False,
+                    )
+                pop_binary_cache[pop_key] = (saved_pop_sort, saved_pop_wave, nb_map)
 
         # Attach physical or documented computational coordinates
         coords, geom_src, is_physical = _resolve_effective_job_geometry(mode, job_channels, geometry_xy)
-        job_sort_rec.set_channel_locations(coords, channel_ids=job_channels)
-        job_wave_rec.set_channel_locations(coords, channel_ids=job_channels)
 
         for idx_c, c in enumerate(job_channels):
             geom_prov_rows.append(
@@ -1802,19 +1855,42 @@ def sort_recording(
 
         # Persist chunked binary cache for reproducible sorting & waveform extraction
         job_slug = safe_slug(job_id)
-        job_bin_dir = prepared_wbc_dir / f"job_{job_slug}"
-        if job_bin_dir.exists():
-            shutil.rmtree(job_bin_dir)
-        n_jobs_cfg = max(1, int(sort_cfg.get("n_jobs", 1) or 1))
-        saved_wave = job_wave_rec.save(
-            format="binary", folder=job_bin_dir / "wave", n_jobs=n_jobs_cfg, chunk_duration="1s", progress_bar=False
-        )
-        if sorter_name != "kilosort4" and wf_lo == sp_lo and wf_hi == sp_hi and wf_ftype == sp_ftype and wf_order == sp_order:
-            saved_sort = saved_wave
+        if reuse_pop_binary:
+            saved_wave = saved_pop_wave.select_channels(job_channels)
+            saved_wave.set_channel_locations(coords, channel_ids=job_channels)
+            if saved_pop_sort is saved_pop_wave:
+                saved_sort = saved_wave
+            else:
+                saved_sort = saved_pop_sort.select_channels(job_channels)
+                saved_sort.set_channel_locations(coords, channel_ids=job_channels)
+            if sorter_name not in {"mountainsort5", "mock_threshold"}:
+                job_bin_dir = prepared_wbc_dir / f"job_{job_slug}"
+                if job_bin_dir.exists():
+                    shutil.rmtree(job_bin_dir)
+                saved_sort = saved_sort.save(
+                    format="binary",
+                    folder=job_bin_dir / "sort",
+                    n_jobs=n_jobs_cfg,
+                    chunk_duration="1s",
+                    progress_bar=False,
+                )
         else:
-            saved_sort = job_sort_rec.save(
-                format="binary", folder=job_bin_dir / "sort", n_jobs=n_jobs_cfg, chunk_duration="1s", progress_bar=False
+            job_sort_rec = sort_ref_rec.select_channels(job_channels)
+            job_wave_rec = wave_ref_rec.select_channels(job_channels)
+            job_sort_rec.set_channel_locations(coords, channel_ids=job_channels)
+            job_wave_rec.set_channel_locations(coords, channel_ids=job_channels)
+            job_bin_dir = prepared_wbc_dir / f"job_{job_slug}"
+            if job_bin_dir.exists():
+                shutil.rmtree(job_bin_dir)
+            saved_wave = job_wave_rec.save(
+                format="binary", folder=job_bin_dir / "wave", n_jobs=n_jobs_cfg, chunk_duration="1s", progress_bar=False
             )
+            if same_sort_wave_branch:
+                saved_sort = saved_wave
+            else:
+                saved_sort = job_sort_rec.save(
+                    format="binary", folder=job_bin_dir / "sort", n_jobs=n_jobs_cfg, chunk_duration="1s", progress_bar=False
+                )
 
         # Run sorter
         unit_spikes_s: dict[str, np.ndarray] = {}

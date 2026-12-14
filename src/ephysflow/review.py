@@ -185,7 +185,7 @@ def export_unit_review(
                 "auto_tier": "empty_cohort",
                 "decision": "",
                 "reviewer": "",
-                "note": "",
+                "note": "set decision='confirm_empty' and fill reviewer",
                 "quality_metrics_sha256": quality_sha,
                 "curation_policy_sha256": policy_sha,
             }
@@ -200,7 +200,7 @@ def export_unit_review(
                     "auto_tier": str(row.auto_tier),
                     "decision": "",
                     "reviewer": "",
-                    "note": "",
+                    "note": "set decision='retain' or 'excluded' and fill reviewer",
                     "quality_metrics_sha256": quality_sha,
                     "curation_policy_sha256": policy_sha,
                 }
