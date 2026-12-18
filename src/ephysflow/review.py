@@ -27,6 +27,7 @@ from typing import Any, Sequence
 import numpy as np
 import pandas as pd
 
+from . import review_panels
 from .contracts import read_table, write_table_pair
 from .paths import (
     AUTOMATIC_METRICS_NAME,
@@ -39,6 +40,8 @@ from .paths import (
 from .provenance import canonical_json_sha256, full_sha256
 
 CURATION_SCHEMA_VERSION = 2
+ISI_FRACTION_ALERT = 0.02
+ISI_RATIO_ALERT = 0.5
 EMPTY_SENTINEL_KEY = "__EMPTY_COHORT_CONFIRMATION__"
 
 
@@ -98,6 +101,43 @@ def _inline_waveform_svg(t_ms: np.ndarray, mean_uv: np.ndarray, p10: np.ndarray,
     )
 
 
+def _isi_warning_html(fraction: float, ratio: float) -> str:
+    """Explain which refractory metric triggered the badge, including ratio-only alerts."""
+    reasons = []
+    if np.isfinite(fraction) and fraction > ISI_FRACTION_ALERT:
+        reasons.append("fraction &gt; 2%")
+    if np.isfinite(ratio) and ratio > ISI_RATIO_ALERT:
+        reasons.append(f"ratio {ratio:.3g} &gt; 0.5" if ratio >= 0.501 else "ratio &gt; 0.5")
+    if not reasons:
+        return ""
+    return '<div class="warn-badge">⚠ High ISI · ' + " · ".join(reasons) + "</div>"
+
+
+def _sorter_label(row: Any) -> str:
+    value = getattr(row, "kilosort_label", None)
+    return str(value).strip().lower() if pd.notna(value) else ""
+
+
+def _isolation_evidence_html(row: Any) -> str:
+    def number(key: str) -> str:
+        value = getattr(row, key, None)
+        return f"{value:.4g}" if pd.notna(value) and np.isfinite(value) else "n/a"
+
+    label = _sorter_label(row)
+    style = "warn-badge" if label in {"mua", "noise"} else "meta"
+    ks = f'<div class="{style}">Kilosort automatic label · {escape(label)}</div>' if label else ""
+    return ks + (
+        f'<div class="meta">Isolation distance {number("isolation_distance")} · '
+        f'L-ratio {number("l_ratio")}</div>'
+    )
+
+
+def _sorter_filter(rows: list[dict[str, Any]]) -> str:
+    if not any(row.get("ks_mua") for row in rows):
+        return ""
+    return """<button class="fbtn" data-filter="ks_mua" onclick="applyFilter('ks_mua', this)">Kilosort mua</button>"""
+
+
 def _inline_isi_svg(isi_json_str: Any, *, refractory_ms: float = 2.0) -> str:
     """Render compact 0–25 ms ISI histogram highlighting refractory-period (<2 ms) bins in red."""
     counts: list[int] = []
@@ -130,7 +170,7 @@ def _inline_isi_svg(isi_json_str: Any, *, refractory_ms: float = 2.0) -> str:
         f'{"".join(bars)}'
         f'<line x1="{x_ref:.1f}" y1="{pad_top:.1f}" x2="{x_ref:.1f}" y2="{pad_top + plot_h:.1f}" stroke="#dc2626" stroke-width="1" stroke-dasharray="2,2"/>'
         f'<text x="{pad_x:.1f}" y="{h - 2:.1f}" font-size="8.5" fill="#64748b">ISI 0 ms</text>'
-        f'<text x="{x_ref + 2:.1f}" y="{h - 2:.1f}" font-size="8.5" fill="#dc2626">{refractory_ms:g} ms</text>'
+        f'<text x="{w / 2:.1f}" y="{h - 2:.1f}" text-anchor="middle" font-size="9" fill="#dc2626">Refractory threshold {refractory_ms:g} ms</text>'
         f'<text x="{w - pad_x:.1f}" y="{h - 2:.1f}" text-anchor="end" font-size="8.5" fill="#64748b">{n_bins} ms</text>'
         f"</svg>"
     )
@@ -165,7 +205,7 @@ def export_unit_review(
     retained_tiers = [str(t) for t in curation_cfg.get("retained_tiers", ("strict_sua", "usable_responsive"))]
     candidates = (
         metrics.loc[metrics["auto_tier"].astype(str).isin(set(retained_tiers))].copy()
-        if not metrics.empty and "auto_tier" in metrics.columns
+        if "auto_tier" in metrics.columns
         else pd.DataFrame()
     )
 
@@ -238,6 +278,7 @@ def export_unit_review(
             else {}
         )
         multi_mk = ("mask_key" in candidates.columns) and (candidates["mask_key"].astype(str).nunique() > 1)
+        candidate_keys = set(candidates.unit_key.astype(str))
         for row in candidates.itertuples(index=False):
             uk = str(row.unit_key)
             svg = ""
@@ -257,19 +298,18 @@ def export_unit_review(
             isi_r = getattr(row, "isi_violations_ratio", np.nan)
             pres_v = getattr(row, "presence_ratio", np.nan)
             n_sp = getattr(row, "num_spikes", 0)
-            high_isi = bool(
-                (np.isfinite(isi_v) and float(isi_v) > 0.02)
-                or (np.isfinite(isi_r) and float(isi_r) > 0.5)
-            )
+            warn_html = _isi_warning_html(isi_v, isi_r)
             js_rows.append(
                 {
                     "unit_key": uk,
                     "recording_id": str(row.recording_id),
                     "unit_id": str(row.unit_id),
                     "auto_tier": str(row.auto_tier),
-                    "decision": "retain",
+                    "decision": "pending",
+                    "grade": str(getattr(row, "quality_grade", "")), **review_panels.review_fields(row),
                     "note": "",
-                    "high_isi": high_isi,
+                    "high_isi": bool(warn_html),
+                    "ks_mua": _sorter_label(row) == "mua",
                     "snr": float(snr_v) if np.isfinite(snr_v) else -1e9,
                     "isi_frac": float(isi_v) if np.isfinite(isi_v) else 1e9,
                     "num_spikes": int(n_sp) if np.isfinite(n_sp) else 0,
@@ -278,29 +318,26 @@ def export_unit_review(
                     "curation_policy_sha256": policy_sha,
                 }
             )
-            warn_html = (
-                f'<div class="warn-badge">⚠ High ISI &gt; 2% — check refractory 0–{isi_thresh_ms:g} ms bin!</div>'
-                if high_isi
-                else ""
-            )
+            peak = escape(str(getattr(row, "peak_channel_id", "")))
             hdr_sub = f" [{getattr(row, 'mask_key', '')}]" if multi_mk else ""
             cards_html.append(
-                f'<div class="card retain" tabindex="0" data-uk="{escape(uk)}" data-tier="{escape(str(row.auto_tier))}" '
-                f'data-high-isi="{1 if high_isi else 0}" onclick="focusAndToggle(this)">'
+                f'<div class="card pending" tabindex="0" data-uk="{escape(uk)}" data-tier="{escape(str(row.auto_tier))}" '
+                f'data-high-isi="{1 if warn_html else 0}" onclick="setFocusCard(this)">'
                 f'<div class="hdr"><b>{escape(str(row.recording_id))} / {escape(str(row.unit_id))}{escape(hdr_sub)}</b>'
                 f'<span class="tag">{escape(str(row.auto_tier))}</span></div>'
-                f"{warn_html}"
+                f"{warn_html}{_isolation_evidence_html(row)}{review_panels.panels(row)}"
                 f'<div class="wf">{svg}</div>'
                 + (f'<div class="isi">{isi_svg}</div>' if isi_svg else "")
-                + f'<div class="meta">SNR={snr_v:.2f} · ISI&lt;{isi_thresh_ms:g}ms={isi_v*100:.2f}% · Pres={pres_v:.2f} · N={int(n_sp) if np.isfinite(n_sp) else 0}</div>'
+                + review_panels.pair_panels(row, tpl_by_uk, candidate_keys)
+                + f'<div class="meta">{("Peak " + peak + " · ") if peak else ""}SNR={snr_v:.2f} · ISI&lt;{isi_thresh_ms:g}ms={isi_v*100:.2f}% · Pres={pres_v:.2f} · N={int(n_sp) if np.isfinite(n_sp) else 0}</div>'
                 f'<input class="note-input" type="text" placeholder="Optional note..." '
                 f'onclick="event.stopPropagation()" oninput="updateNote(this, this.closest(\'.card\').dataset.uk)"/>'
-                f'<div class="state">RETAIN (Click or press E/R)</div>'
+                f'<div class="state">PENDING</div>{review_panels.buttons(False)}'
                 f"</div>"
             )
 
     download_fname = f"{rec_id_resolved}__curation_overrides.csv" if rec_id_resolved else "curation_overrides.csv"
-    storage_key = f"ephysflow_review_v2::{rec_id_resolved}::{quality_sha[:16]}::{policy_sha[:16]}"
+    storage_key = f"ephysflow_review_v3::{rec_id_resolved}::{quality_sha[:16]}::{policy_sha[:16]}"
     html = f"""<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -328,17 +365,21 @@ button.warn {{ background:#d97706; }}
 .meta {{ font-size:12px; color:#475569; margin-top:4px; }}
 .state {{ margin-top:6px; font-size:12px; font-weight:700; color:#15803d; }}
 .card.excluded .state {{ color:#b91c1c; }}
+{review_panels.STYLE}
 </style>
 </head>
 <body>
 <h1>EphysFlow Manual SUA Waveform Curation</h1>
-<p style="color:#475569;font-size:13.5px;">All candidate units default to <b>retain</b>; click any card or use keyboard shortcuts (<code>J</code>/<code>K</code>/arrows navigate, <code>E</code> exclude, <code>R</code> retain). Progress autosaves locally in your browser (<code>localStorage</code>). When finished, enter your Reviewer name, export <code>{escape(download_fname)}</code>, and run <code>ephys resume</code>.</p>
+<p style="color:#475569;font-size:13.5px;">{review_panels.INSTRUCTIONS}</p>
+{review_panels.quality_controls(js_rows)}
 <div class="bar">
   <label>Reviewer: <input id="reviewer" placeholder="Required, e.g. J. Smith" oninput="scheduleSaveDraft()"/></label>
   <button onclick="exportCsv()">Export {escape(download_fname)}</button>
-  <button class="warn" onclick="bulkExcludeUsableResponsive()">Exclude usable_responsive</button>
+
+  {review_panels.PENDING_BUTTON}
   <button class="secondary" onclick="clearDraft()">Clear Local Draft</button>
   <span id="counts" style="font-size:13px;color:#334155;"></span>
+  {review_panels.PENDING_STATUS}
 </div>
 <div class="filters">
   <button class="fbtn active" data-filter="all" onclick="applyFilter('all', this)">All</button>
@@ -346,8 +387,10 @@ button.warn {{ background:#d97706; }}
   <button class="fbtn" data-filter="excluded" onclick="applyFilter('excluded', this)">Excluded</button>
   <button class="fbtn" data-filter="strict_sua" onclick="applyFilter('strict_sua', this)">strict_sua</button>
   <button class="fbtn" data-filter="usable_responsive" onclick="applyFilter('usable_responsive', this)">usable_responsive</button>
-  <button class="fbtn" data-filter="high_isi" onclick="applyFilter('high_isi', this)">⚠ High ISI (&gt;2%)</button>
-  <input id="searchBox" type="search" placeholder="Search unit / note..." oninput="applyFilter(ACTIVE_FILTER)"/>
+  <button class="fbtn" data-filter="high_isi" onclick="applyFilter('high_isi', this)">⚠ High ISI (fraction &gt;2% or ratio &gt;0.5)</button>
+  {_sorter_filter(js_rows)}
+  {review_panels.FILTERS}
+  <input id="searchBox" type="search" placeholder="Search unit / contact / note..." oninput="applyFilter(ACTIVE_FILTER)"/>
   <select id="sortSelect" onchange="applySort()">
     <option value="default">Sort: Default</option>
     <option value="snr_desc">Sort: SNR (High→Low)</option>
@@ -386,10 +429,11 @@ function scheduleSaveDraft() {{
 }}
 function renderCardState(el, item) {{
   if (!el || !item) return;
+  el.classList.toggle('pending', item.decision === 'pending');
   el.classList.toggle('excluded', item.decision === 'excluded');
   el.classList.toggle('retain', item.decision === 'retain');
   const st = el.querySelector('.state');
-  if (st) st.textContent = item.decision === 'retain' ? 'RETAIN (Click or press E/R)' : 'EXCLUDED (Click or press E/R)';
+  if (st) st.textContent = item.decision.toUpperCase();
 }}
 function loadDraft() {{
   try {{
@@ -415,6 +459,7 @@ function loadDraft() {{
   }} catch (e) {{}}
 }}
 function clearDraft() {{
+  if (!confirm('Clear saved review decisions and notes on this device?')) return;
   DRAFT_CLEARED = true;
   if (SAVE_TIMER !== null) {{ clearTimeout(SAVE_TIMER); SAVE_TIMER = null; }}
   window.removeEventListener('pagehide', saveDraft);
@@ -423,29 +468,46 @@ function clearDraft() {{
   location.reload();
 }}
 function updateCounts() {{
-  let r = 0, e = 0, c = 0, hi = 0;
+  let r = 0, e = 0, c = 0, hi = 0, mua = 0, keptMua = 0;
   for (const x of ROWS) {{
     if (x.decision === 'retain') r++;
     else if (x.decision === 'excluded') e++;
     else if (x.decision === 'confirm_empty') c++;
     if (x.high_isi) hi++;
+    if (x.ks_mua) {{
+      mua++;
+      if (x.decision === 'retain') keptMua++;
+    }}
   }}
-  document.getElementById('counts').textContent = `Total: ${{ROWS.length}} | retain: ${{r}} | excluded: ${{e}} | High ISI: ${{hi}}` + (c ? ` | confirm_empty: ${{c}}` : '');
+  updatePendingCount(ROWS.length - r - e - c);
+  document.getElementById('counts').textContent = `Total: ${{ROWS.length}} | Pending: ${{ROWS.length - r - e - c}} | retain: ${{r}} | excluded: ${{e}} | High ISI: ${{hi}}` + (mua ? ` | Retained Kilosort mua: ${{keptMua}}/${{mua}}` : '') + (c ? ` | confirm_empty: ${{c}}` : '');
 }}
 function cardMatchesFilter(item, mode, q) {{
   let show = true;
-  if (mode === 'retain') show = item.decision === 'retain';
+  if (mode === 'pending') show = item.decision === 'pending';
+  else if (['A','B','C'].includes(mode)) show = item.grade === mode;
+  else if (mode === 'retain') show = item.decision === 'retain';
   else if (mode === 'excluded') show = item.decision === 'excluded';
+  else if (mode === 'overlap') show = Boolean(item.overlap);
+  else if (mode === 'wire_peak') show = Boolean(item.wire_peak);
+  else if (mode === 'wire_preview') show = Boolean(item.wire_preview);
+  else if (mode === 'insufficient' || mode === 'not_supported') show = item.rp === mode;
+  else if (mode === 'separation') show = Boolean(item.reasons?.includes('local separation'));
+  else if (mode === 'stability') show = Boolean(item.reasons?.includes('stability'));
+  else if (mode === 'changed') show = previewChanged(item);
   else if (mode === 'high_isi') show = Boolean(item.high_isi);
+  else if (mode === 'ks_mua') show = Boolean(item.ks_mua);
   else if (mode !== 'all') show = item.auto_tier === mode;
   if (show && q) {{
-    const hay = `${{item.recording_id}} ${{item.unit_id}} ${{item.unit_key}} ${{item.note || ''}}`.toLowerCase();
+    const hay = `${{item.recording_id}} ${{item.unit_id}} ${{item.unit_key}} ${{item.peak || ''}} ${{item.note || ''}}`.toLowerCase();
     show = hay.includes(q);
   }}
   return show;
 }}
 function applyFilter(mode, btn) {{
+  document.getElementById('pendingStatus').textContent = '';
   ACTIVE_FILTER = mode;
+  refreshPreviews();
   document.querySelectorAll('.fbtn').forEach(b => b.classList.toggle('active', b.dataset.filter === mode));
   const q = (document.getElementById('searchBox')?.value || '').trim().toLowerCase();
   for (const el of ALL_CARD_ELS) {{
@@ -473,7 +535,8 @@ function applySort() {{
   grid.appendChild(frag);
   ALL_CARD_ELS = Array.from(grid.querySelectorAll('.card[data-uk]'));
 }}
-function setFocusCard(el) {{
+{review_panels.PENDING_NAVIGATION}
+function setFocusCard(el, reveal = false) {{
   if (FOCUSED_UK !== null) {{
     const prev = CARD_EL_MAP.get(FOCUSED_UK);
     if (prev) prev.classList.remove('focused');
@@ -481,12 +544,14 @@ function setFocusCard(el) {{
   if (!el) {{ FOCUSED_UK = null; return; }}
   el.classList.add('focused');
   FOCUSED_UK = el.dataset.uk;
-  el.scrollIntoView({{ block: 'nearest', behavior: 'smooth' }});
+  el.style.scrollMarginTop = (document.querySelector('.bar').offsetHeight + 20) + 'px';
+  if (reveal) el.focus({{preventScroll: true}});
+  el.scrollIntoView({{ block: reveal ? 'start' : 'nearest', behavior: reveal ? 'instant' : 'smooth' }});
 }}
 function setDecision(uk, dec) {{
   const item = ROW_MAP.get(uk);
   if (!item || item.decision === 'confirm_empty') return;
-  const visBefore = (ACTIVE_FILTER === 'retain' || ACTIVE_FILTER === 'excluded')
+  const visBefore = (['pending','retain','excluded'].includes(ACTIVE_FILTER))
     ? ALL_CARD_ELS.filter(c => c.style.display !== 'none')
     : null;
   const prevPos = visBefore ? visBefore.findIndex(c => c.dataset.uk === uk) : -1;
@@ -495,7 +560,14 @@ function setDecision(uk, dec) {{
   renderCardState(el, item);
   updateCounts();
   scheduleSaveDraft();
-  if (el && (ACTIVE_FILTER === 'retain' || ACTIVE_FILTER === 'excluded')) {{
+  if (el && ACTIVE_FILTER === 'pending' && prevPos >= 0) {{
+    applyFilter('pending');
+    const next = visBefore[prevPos + 1] || (prevPos > 0 ? visBefore[0] : null);
+    if (!next && ROWS.some(row => row.decision === 'pending')) jumpToPending();
+    else focusPending(next);
+    return;
+  }}
+  if (el && (['retain','excluded'].includes(ACTIVE_FILTER))) {{
     const q = (document.getElementById('searchBox')?.value || '').trim().toLowerCase();
     const stillVisible = cardMatchesFilter(item, ACTIVE_FILTER, q);
     el.style.display = stillVisible ? '' : 'none';
@@ -511,35 +583,14 @@ function updateNote(inp, uk) {{
   item.note = inp.value || '';
   scheduleSaveDraft();
 }}
-function toggleCard(el) {{
-  const uk = el.dataset.uk;
-  const item = ROW_MAP.get(uk);
-  if (!item || item.decision === 'confirm_empty') return;
-  setDecision(uk, item.decision === 'retain' ? 'excluded' : 'retain');
-}}
-function focusAndToggle(el) {{
-  setFocusCard(el);
-  toggleCard(el);
-}}
-function bulkExcludeUsableResponsive() {{
-  let changed = 0;
-  for (const row of ROWS) {{
-    if (row.auto_tier === 'usable_responsive' && row.decision === 'retain') {{
-      row.decision = 'excluded';
-      const el = CARD_EL_MAP.get(row.unit_key);
-      renderCardState(el, row);
-      changed++;
-    }}
-  }}
-  if (changed > 0) {{
-    updateCounts();
-    saveDraft();
-    applyFilter(ACTIVE_FILTER);
-  }}
-}}
 document.addEventListener('keydown', ev => {{
   const tag = (ev.target && ev.target.tagName) ? ev.target.tagName.toLowerCase() : '';
-  if (tag === 'input' || tag === 'textarea' || tag === 'select') return;
+  if (ev.repeat || ev.ctrlKey || ev.altKey || ev.metaKey || ['input','textarea','select'].includes(tag)) return;
+  if (ev.key === 'p' || ev.key === 'P') {{
+    ev.preventDefault();
+    jumpToPending();
+    return;
+  }}
   const vis = ALL_CARD_ELS.filter(el => el.style.display !== 'none');
   if (!vis.length) return;
   let curPos = vis.findIndex(el => el.dataset.uk === FOCUSED_UK);
@@ -551,12 +602,14 @@ document.addEventListener('keydown', ev => {{
     setFocusCard(vis[Math.max(0, curPos <= 0 ? 0 : curPos - 1)]);
   }} else if (ev.key === 'e' || ev.key === 'E') {{
     ev.preventDefault();
-    const target = curPos >= 0 ? vis[curPos] : vis[0];
+    if (curPos < 0) return;
+    const target = vis[curPos];
     setFocusCard(target);
     setDecision(target.dataset.uk, 'excluded');
   }} else if (ev.key === 'r' || ev.key === 'R') {{
     ev.preventDefault();
-    const target = curPos >= 0 ? vis[curPos] : vis[0];
+    if (curPos < 0) return;
+    const target = vis[curPos];
     setFocusCard(target);
     setDecision(target.dataset.uk, 'retain');
   }}
@@ -565,6 +618,10 @@ window.addEventListener('pagehide', saveDraft);
 window.addEventListener('beforeunload', saveDraft);
 function exportCsv() {{
   saveDraft();
+  if (ROWS.some(row => row.decision === 'pending')) {{
+    jumpToPending(true);
+    return;
+  }}
   const rev = document.getElementById('reviewer').value.trim();
   if (!rev) {{ alert('Please enter Reviewer name before exporting.'); return; }}
   const cols = ['unit_key','recording_id','unit_id','auto_tier','decision','reviewer','note','quality_metrics_sha256','curation_policy_sha256'];
@@ -580,6 +637,7 @@ function exportCsv() {{
   a.click();
 }}
 loadDraft();
+refreshPreviews();
 updateCounts();
 </script>
 </body>
@@ -618,6 +676,7 @@ def prepare_manual_review(
     quality_metrics_path: Path,
     overrides_csv_path: Path,
     curation_cfg: dict[str, Any],
+    unit_scope: str = "primary",
 ) -> dict[str, Any]:
     """Validate human `curation_overrides.csv` without modifying any files on disk.
 
@@ -631,13 +690,15 @@ def prepare_manual_review(
         raise ReviewRefused(f"Review CSV does not exist: {overrides_src}")
 
     metrics = read_table(quality_path)
+    if "split_review_required" in metrics and not metrics.split_review_required.eq(False).all():
+        raise ReviewRefused("Pending split decisions. Use split_review.html before final waveform review.")
     quality_sha = full_sha256(quality_path)
     policy_sha = canonical_json_sha256(dict(curation_cfg))
     retained_tiers = [str(t) for t in curation_cfg.get("retained_tiers", ("strict_sua", "usable_responsive"))]
 
     candidates = (
         metrics.loc[metrics["auto_tier"].astype(str).isin(set(retained_tiers))].copy()
-        if not metrics.empty and "auto_tier" in metrics.columns
+        if "auto_tier" in metrics.columns
         else pd.DataFrame()
     )
     expected_keys = (
@@ -665,6 +726,8 @@ def prepare_manual_review(
             f"curation_overrides.csv unit_key set does not match current auto-eligible cohort "
             f"(missing={missing[:5]}, extra={extra[:5]}). Review cannot promote auto-excluded units."
         )
+    if not candidates.empty and candidates["auto_tier"].eq("excluded").any():
+        raise ReviewRefused("A policy cannot promote auto-excluded units.")
     if ov["reviewer"].eq("").any():
         raise ReviewRefused("Every row in curation_overrides.csv must carry a non-empty reviewer identity.")
 
@@ -684,7 +747,23 @@ def prepare_manual_review(
         retained_keys = set(ov.loc[ov["decision"] == "retain", "unit_key"])
         curated = candidates.loc[candidates["unit_key"].astype(str).isin(retained_keys)].copy().reset_index(drop=True)
 
+    reviewed_count = len(curated)
+    grade_counts = {}
+    if unit_scope not in {"primary", "extended"}:
+        raise ReviewRefused("Unknown unit scope. Choose primary or extended.")
+    if "quality_grade" in metrics:
+        if not candidates["quality_grade"].isin(["A", "B", "C"]).all():
+            raise ReviewRefused("Only eligible, graded candidates can be reviewed.")
+        grade_counts = curated["quality_grade"].value_counts().to_dict()
+        allowed = {"A"} if unit_scope == "primary" else {"A","B"}
+        curated = curated.loc[curated["quality_grade"].isin(allowed)].copy().reset_index(drop=True)
+        curated = curated.drop(columns=["review_evidence_json"], errors="ignore")
+    else:
+        if unit_scope == "extended":
+            raise ReviewRefused("Extended analysis requires regraded metrics. Run upstream first.")
+        unit_scope = "legacy"
     return {
+        "unit_scope": unit_scope, "reviewed_count": reviewed_count, "grade_counts": grade_counts,
         "review_dir": rdir,
         "quality_path": quality_path,
         "overrides_src": overrides_src,
@@ -731,6 +810,9 @@ def commit_manual_review(prepared: dict[str, Any]) -> tuple[Path, dict[str, Any]
         "n_review_candidates": n_candidates,
         "n_units_reviewed": n_candidates,
         "n_units_curated": int(len(curated)),
+        "unit_scope": prepared["unit_scope"],
+        "retained_by_grade": prepared["grade_counts"],
+        "n_review_retained": prepared["reviewed_count"],
         "reviewers": sorted(set(ov["reviewer"].tolist())),
     }
     (review_dir / CURATION_STATUS_NAME).write_text(json.dumps(status, indent=2) + "\n", encoding="utf-8")
@@ -798,6 +880,10 @@ def require_current_review(
         raise ReviewRefused("Reviewer identity is missing from curation_status.json.")
 
     cur_df = read_table(cur_path)
+    if "quality_grade" in cur_df:
+        allowed = {"primary": ["A"], "extended": ["A", "B"]}.get(status.get("unit_scope"))
+        if allowed is None or not cur_df["quality_grade"].isin(allowed).all():
+            raise ReviewRefused("Invalid graded selection for the recorded analysis scope.")
     if len(cur_df) != int(status.get("n_units_curated", -1)):
         raise ReviewRefused("Curated unit count mismatch in curation_status.json.")
     return cur_path, status
@@ -833,7 +919,7 @@ def generate_cohort_review_html(
         templates = read_table(tpl_path) if tpl_path.is_file() else pd.DataFrame()
         candidates = (
             metrics.loc[metrics["auto_tier"].astype(str).isin(set(retained_tiers))].copy()
-            if not metrics.empty and "auto_tier" in metrics.columns
+            if "auto_tier" in metrics.columns
             else pd.DataFrame()
         )
         cards: list[str] = []
@@ -863,6 +949,7 @@ def generate_cohort_review_html(
                 else {}
             )
             multi_mk = ("mask_key" in candidates.columns) and (candidates["mask_key"].astype(str).nunique() > 1)
+            candidate_keys = set(candidates.unit_key.astype(str))
             for row in candidates.itertuples(index=False):
                 uk = str(row.unit_key)
                 svg = ""
@@ -882,10 +969,7 @@ def generate_cohort_review_html(
                 isi_r = getattr(row, "isi_violations_ratio", np.nan)
                 pres_v = getattr(row, "presence_ratio", np.nan)
                 n_sp = getattr(row, "num_spikes", 0)
-                high_isi = bool(
-                    (np.isfinite(isi_v) and float(isi_v) > 0.02)
-                    or (np.isfinite(isi_r) and float(isi_r) > 0.5)
-                )
+                warn_html = _isi_warning_html(isi_v, isi_r)
                 cur_idx = row_idx
                 js_rows.append(
                     {
@@ -894,9 +978,11 @@ def generate_cohort_review_html(
                         "recording_id": rid_s,
                         "unit_id": str(row.unit_id),
                         "auto_tier": str(row.auto_tier),
-                        "decision": "retain",
+                        "decision": "pending",
+                        "grade": str(getattr(row, "quality_grade", "")), **review_panels.review_fields(row),
                         "note": "",
-                        "high_isi": high_isi,
+                        "high_isi": bool(warn_html),
+                        "ks_mua": _sorter_label(row) == "mua",
                         "snr": float(snr_v) if np.isfinite(snr_v) else -1e9,
                         "isi_frac": float(isi_v) if np.isfinite(isi_v) else 1e9,
                         "num_spikes": int(n_sp) if np.isfinite(n_sp) else 0,
@@ -905,24 +991,21 @@ def generate_cohort_review_html(
                     }
                 )
                 row_idx += 1
-                warn_html = (
-                    f'<div class="warn-badge">⚠ High ISI &gt; 2% — check refractory 0–{isi_thresh_ms:g} ms bin!</div>'
-                    if high_isi
-                    else ""
-                )
+                peak = escape(str(getattr(row, "peak_channel_id", "")))
                 hdr_sub = f" [{getattr(row, 'mask_key', '')}]" if multi_mk else ""
                 cards.append(
-                    f'<div class="card retain" tabindex="0" data-idx="{cur_idx}" data-rec="{escape(rid_s)}" '
-                    f'data-tier="{escape(str(row.auto_tier))}" data-high-isi="{1 if high_isi else 0}" onclick="focusAndToggle(this)">'
+                    f'<div class="card pending" tabindex="0" data-idx="{cur_idx}" data-rec="{escape(rid_s)}" '
+                    f'data-tier="{escape(str(row.auto_tier))}" data-high-isi="{1 if warn_html else 0}" onclick="setFocusCard(this)">'
                     f'<div class="hdr"><b>{escape(rid_s)} / {escape(str(row.unit_id))}{escape(hdr_sub)}</b>'
                     f'<span class="tag">{escape(str(row.auto_tier))}</span></div>'
-                    f"{warn_html}"
+                    f"{warn_html}{_isolation_evidence_html(row)}{review_panels.panels(row)}"
                     f'<div class="wf">{svg}</div>'
                     + (f'<div class="isi">{isi_svg}</div>' if isi_svg else "")
-                    + f'<div class="meta">SNR={snr_v:.2f} · ISI&lt;{isi_thresh_ms:g}ms={isi_v*100:.2f}% · Pres={pres_v:.2f} · N={int(n_sp) if np.isfinite(n_sp) else 0}</div>'
+                    + review_panels.pair_panels(row, tpl_by_uk, candidate_keys)
+                    + f'<div class="meta">{("Peak " + peak + " · ") if peak else ""}SNR={snr_v:.2f} · ISI&lt;{isi_thresh_ms:g}ms={isi_v*100:.2f}% · Pres={pres_v:.2f} · N={int(n_sp) if np.isfinite(n_sp) else 0}</div>'
                     f'<input class="note-input" type="text" placeholder="Optional note..." '
                     f'onclick="event.stopPropagation()" oninput="updateNote(this, {cur_idx})"/>'
-                    f'<div class="state">RETAIN (Click or press E/R)</div>'
+                    f'<div class="state">PENDING</div>{review_panels.buttons(True)}'
                     f"</div>"
                 )
         sections_html.append(
@@ -937,7 +1020,7 @@ def generate_cohort_review_html(
     cohort_key_hash = canonical_json_sha256(
         {"policy_sha": policy_sha, "rows": [(r["recording_id"], r["unit_key"], r["quality_metrics_sha256"]) for r in js_rows]}
     )
-    cohort_storage_key = f"ephysflow_cohort_review_v2::{cohort_key_hash[:24]}"
+    cohort_storage_key = f"ephysflow_cohort_review_v3::{cohort_key_hash[:24]}"
     html = f"""<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -967,17 +1050,21 @@ h2 {{ font-size:16px; margin:20px 0 10px 0; border-bottom:1px solid #cbd5e1; pad
 .meta {{ font-size:12px; color:#475569; margin-top:4px; }}
 .state {{ margin-top:6px; font-size:12px; font-weight:700; color:#15803d; }}
 .card.excluded .state {{ color:#b91c1c; }}
+{review_panels.STYLE}
 </style>
 </head>
 <body>
 <h1>EphysFlow Unified Cohort SUA Waveform Curation</h1>
-<p style="color:#475569;font-size:13.5px;">Review all {len(recording_ids)} recordings in one place. Click any card or use keyboard shortcuts (<code>J</code>/<code>K</code>/arrows navigate, <code>E</code> exclude, <code>R</code> retain). Progress autosaves per recording in <code>localStorage</code>. Enter Reviewer name, export the combined <code>curation_overrides.csv</code>, and run <code>ephys resume &lt;project&gt; --review-csv curation_overrides.csv</code>.</p>
+<p style="color:#475569;font-size:13.5px;">{review_panels.INSTRUCTIONS}</p>
+{review_panels.quality_controls(js_rows)}
 <div class="bar">
   <label>Reviewer: <input id="reviewer" placeholder="Required, e.g. J. Smith" oninput="scheduleSaveDraft()"/></label>
   <button onclick="exportCsv()">Export Unified curation_overrides.csv</button>
-  <button class="warn" onclick="bulkExcludeUsableResponsive()">Exclude usable_responsive</button>
+
+  {review_panels.PENDING_BUTTON}
   <button class="secondary" onclick="clearDraft()">Clear Local Draft</button>
   <span id="counts" style="font-size:13px;color:#334155;"></span>
+  {review_panels.PENDING_STATUS}
 </div>
 <div class="filters">
   <button class="fbtn active" data-filter="all" onclick="applyFilter('all', this)">All</button>
@@ -985,12 +1072,14 @@ h2 {{ font-size:16px; margin:20px 0 10px 0; border-bottom:1px solid #cbd5e1; pad
   <button class="fbtn" data-filter="excluded" onclick="applyFilter('excluded', this)">Excluded</button>
   <button class="fbtn" data-filter="strict_sua" onclick="applyFilter('strict_sua', this)">strict_sua</button>
   <button class="fbtn" data-filter="usable_responsive" onclick="applyFilter('usable_responsive', this)">usable_responsive</button>
-  <button class="fbtn" data-filter="high_isi" onclick="applyFilter('high_isi', this)">⚠ High ISI (&gt;2%)</button>
+  <button class="fbtn" data-filter="high_isi" onclick="applyFilter('high_isi', this)">⚠ High ISI (fraction &gt;2% or ratio &gt;0.5)</button>
+  {_sorter_filter(js_rows)}
+  {review_panels.FILTERS}
   <select id="recFilter" onchange="applyFilter(ACTIVE_FILTER)">
     <option value="__ALL__">All Recordings</option>
     {rec_options_html}
   </select>
-  <input id="searchBox" type="search" placeholder="Search unit / note..." oninput="applyFilter(ACTIVE_FILTER)"/>
+  <input id="searchBox" type="search" placeholder="Search unit / contact / note..." oninput="applyFilter(ACTIVE_FILTER)"/>
   <select id="sortSelect" onchange="applySort()">
     <option value="default">Sort: Default</option>
     <option value="snr_desc">Sort: SNR (High→Low)</option>
@@ -1011,7 +1100,7 @@ let FOCUSED_IDX = null;
 let SAVE_TIMER = null;
 let DRAFT_CLEARED = false;
 function recStorageKey(row) {{
-  return `ephysflow_review_v2::${{row.recording_id}}::${{String(row.quality_metrics_sha256 || '').slice(0, 16)}}::${{String(row.curation_policy_sha256 || '').slice(0, 16)}}`;
+  return `ephysflow_review_v3::${{row.recording_id}}::${{String(row.quality_metrics_sha256 || '').slice(0, 16)}}::${{String(row.curation_policy_sha256 || '').slice(0, 16)}}`;
 }}
 function saveDraft() {{
   if (DRAFT_CLEARED) return;
@@ -1043,10 +1132,11 @@ function scheduleSaveDraft() {{
 }}
 function renderCardState(el, item) {{
   if (!el || !item) return;
+  el.classList.toggle('pending', item.decision === 'pending');
   el.classList.toggle('excluded', item.decision === 'excluded');
   el.classList.toggle('retain', item.decision === 'retain');
   const st = el.querySelector('.state');
-  if (st) st.textContent = item.decision === 'retain' ? 'RETAIN (Click or press E/R)' : 'EXCLUDED (Click or press E/R)';
+  if (st) st.textContent = item.decision.toUpperCase();
 }}
 function loadDraft() {{
   try {{
@@ -1090,6 +1180,7 @@ function loadDraft() {{
   }} catch (e) {{}}
 }}
 function clearDraft() {{
+  if (!confirm('Clear saved review decisions and notes on this device?')) return;
   DRAFT_CLEARED = true;
   if (SAVE_TIMER !== null) {{ clearTimeout(SAVE_TIMER); SAVE_TIMER = null; }}
   window.removeEventListener('pagehide', saveDraft);
@@ -1105,29 +1196,46 @@ function clearDraft() {{
   location.reload();
 }}
 function updateCounts() {{
-  let r = 0, e = 0, c = 0, hi = 0;
+  let r = 0, e = 0, c = 0, hi = 0, mua = 0, keptMua = 0;
   for (const x of ROWS) {{
     if (x.decision === 'retain') r++;
     else if (x.decision === 'excluded') e++;
     else if (x.decision === 'confirm_empty') c++;
     if (x.high_isi) hi++;
+    if (x.ks_mua) {{
+      mua++;
+      if (x.decision === 'retain') keptMua++;
+    }}
   }}
-  document.getElementById('counts').textContent = `Total rows: ${{ROWS.length}} | retain: ${{r}} | excluded: ${{e}} | confirm_empty: ${{c}} | High ISI: ${{hi}}`;
+  updatePendingCount(ROWS.length - r - e - c);
+  document.getElementById('counts').textContent = `Total rows: ${{ROWS.length}} | Pending: ${{ROWS.length - r - e - c}} | retain: ${{r}} | excluded: ${{e}} | confirm_empty: ${{c}} | High ISI: ${{hi}}` + (mua ? ` | Retained Kilosort mua: ${{keptMua}}/${{mua}}` : '');
 }}
 function cardMatchesFilter(item, mode, q) {{
   let show = true;
-  if (mode === 'retain') show = item.decision === 'retain';
+  if (mode === 'pending') show = item.decision === 'pending';
+  else if (['A','B','C'].includes(mode)) show = item.grade === mode;
+  else if (mode === 'retain') show = item.decision === 'retain';
   else if (mode === 'excluded') show = item.decision === 'excluded';
+  else if (mode === 'overlap') show = Boolean(item.overlap);
+  else if (mode === 'wire_peak') show = Boolean(item.wire_peak);
+  else if (mode === 'wire_preview') show = Boolean(item.wire_preview);
+  else if (mode === 'insufficient' || mode === 'not_supported') show = item.rp === mode;
+  else if (mode === 'separation') show = Boolean(item.reasons?.includes('local separation'));
+  else if (mode === 'stability') show = Boolean(item.reasons?.includes('stability'));
+  else if (mode === 'changed') show = previewChanged(item);
   else if (mode === 'high_isi') show = Boolean(item.high_isi);
+  else if (mode === 'ks_mua') show = Boolean(item.ks_mua);
   else if (mode !== 'all') show = item.auto_tier === mode;
   if (show && q) {{
-    const hay = `${{item.recording_id}} ${{item.unit_id}} ${{item.unit_key}} ${{item.note || ''}}`.toLowerCase();
+    const hay = `${{item.recording_id}} ${{item.unit_id}} ${{item.unit_key}} ${{item.peak || ''}} ${{item.note || ''}}`.toLowerCase();
     show = hay.includes(q);
   }}
   return show;
 }}
 function applyFilter(mode, btn) {{
+  document.getElementById('pendingStatus').textContent = '';
   ACTIVE_FILTER = mode;
+  refreshPreviews();
   document.querySelectorAll('.fbtn').forEach(b => b.classList.toggle('active', b.dataset.filter === mode));
   const recSel = document.getElementById('recFilter')?.value || '__ALL__';
   const q = (document.getElementById('searchBox')?.value || '').trim().toLowerCase();
@@ -1136,11 +1244,14 @@ function applyFilter(mode, btn) {{
     const recOk = (recSel === '__ALL__' || secRec === recSel);
     sec.style.display = recOk ? '' : 'none';
     if (!recOk) return;
+    let visible = false;
     sec.querySelectorAll('.card[data-idx]').forEach(el => {{
       const item = ROW_MAP.get(Number(el.dataset.idx));
       if (!item) return;
       el.style.display = cardMatchesFilter(item, mode, q) ? '' : 'none';
+      if (el.style.display !== 'none') visible = true;
     }});
+    if ((mode !== 'all' || q) && !visible) sec.style.display = 'none';
   }});
 }}
 function applySort() {{
@@ -1162,7 +1273,8 @@ function applySort() {{
   }});
   ALL_CARD_ELS = Array.from(document.querySelectorAll('.card[data-idx]'));
 }}
-function setFocusCard(el) {{
+{review_panels.PENDING_NAVIGATION}
+function setFocusCard(el, reveal = false) {{
   if (FOCUSED_IDX !== null) {{
     const prev = CARD_EL_MAP.get(FOCUSED_IDX);
     if (prev) prev.classList.remove('focused');
@@ -1170,13 +1282,15 @@ function setFocusCard(el) {{
   if (!el) {{ FOCUSED_IDX = null; return; }}
   el.classList.add('focused');
   FOCUSED_IDX = Number(el.dataset.idx);
-  el.scrollIntoView({{ block: 'nearest', behavior: 'smooth' }});
+  el.style.scrollMarginTop = (document.querySelector('.bar').offsetHeight + 20) + 'px';
+  if (reveal) el.focus({{preventScroll: true}});
+  el.scrollIntoView({{ block: reveal ? 'start' : 'nearest', behavior: reveal ? 'instant' : 'smooth' }});
 }}
 function setDecision(idx, dec) {{
   const item = ROW_MAP.get(idx);
   if (!item || item.decision === 'confirm_empty') return;
   const recSel = document.getElementById('recFilter')?.value || '__ALL__';
-  const visBefore = (ACTIVE_FILTER === 'retain' || ACTIVE_FILTER === 'excluded')
+  const visBefore = (['pending','retain','excluded'].includes(ACTIVE_FILTER))
     ? ALL_CARD_ELS.filter(c => c.style.display !== 'none' && (recSel === '__ALL__' || c.dataset.rec === recSel))
     : null;
   const prevPos = visBefore ? visBefore.findIndex(c => Number(c.dataset.idx) === idx) : -1;
@@ -1185,7 +1299,14 @@ function setDecision(idx, dec) {{
   renderCardState(el, item);
   updateCounts();
   scheduleSaveDraft();
-  if (el && (ACTIVE_FILTER === 'retain' || ACTIVE_FILTER === 'excluded')) {{
+  if (el && ACTIVE_FILTER === 'pending' && prevPos >= 0) {{
+    applyFilter('pending');
+    const next = visBefore[prevPos + 1] || (prevPos > 0 ? visBefore[0] : null);
+    if (!next && ROWS.some(row => row.decision === 'pending')) jumpToPending();
+    else focusPending(next);
+    return;
+  }}
+  if (el && (['retain','excluded'].includes(ACTIVE_FILTER))) {{
     const q = (document.getElementById('searchBox')?.value || '').trim().toLowerCase();
     const stillVisible = cardMatchesFilter(item, ACTIVE_FILTER, q);
     el.style.display = stillVisible ? '' : 'none';
@@ -1201,35 +1322,14 @@ function updateNote(inp, idx) {{
   item.note = inp.value || '';
   scheduleSaveDraft();
 }}
-function toggleCard(el) {{
-  const idx = Number(el.dataset.idx);
-  const item = ROW_MAP.get(idx);
-  if (!item || item.decision === 'confirm_empty') return;
-  setDecision(idx, item.decision === 'retain' ? 'excluded' : 'retain');
-}}
-function focusAndToggle(el) {{
-  setFocusCard(el);
-  toggleCard(el);
-}}
-function bulkExcludeUsableResponsive() {{
-  let changed = 0;
-  for (const row of ROWS) {{
-    if (row.auto_tier === 'usable_responsive' && row.decision === 'retain') {{
-      row.decision = 'excluded';
-      const el = CARD_EL_MAP.get(row.idx);
-      renderCardState(el, row);
-      changed++;
-    }}
-  }}
-  if (changed > 0) {{
-    updateCounts();
-    saveDraft();
-    applyFilter(ACTIVE_FILTER);
-  }}
-}}
 document.addEventListener('keydown', ev => {{
   const tag = (ev.target && ev.target.tagName) ? ev.target.tagName.toLowerCase() : '';
-  if (tag === 'input' || tag === 'textarea' || tag === 'select') return;
+  if (ev.repeat || ev.ctrlKey || ev.altKey || ev.metaKey || ['input','textarea','select'].includes(tag)) return;
+  if (ev.key === 'p' || ev.key === 'P') {{
+    ev.preventDefault();
+    jumpToPending();
+    return;
+  }}
   const recSel = document.getElementById('recFilter')?.value || '__ALL__';
   const vis = ALL_CARD_ELS.filter(el => el.style.display !== 'none' && (recSel === '__ALL__' || el.dataset.rec === recSel));
   if (!vis.length) return;
@@ -1242,12 +1342,14 @@ document.addEventListener('keydown', ev => {{
     setFocusCard(vis[Math.max(0, curPos <= 0 ? 0 : curPos - 1)]);
   }} else if (ev.key === 'e' || ev.key === 'E') {{
     ev.preventDefault();
-    const target = curPos >= 0 ? vis[curPos] : vis[0];
+    if (curPos < 0) return;
+    const target = vis[curPos];
     setFocusCard(target);
     setDecision(Number(target.dataset.idx), 'excluded');
   }} else if (ev.key === 'r' || ev.key === 'R') {{
     ev.preventDefault();
-    const target = curPos >= 0 ? vis[curPos] : vis[0];
+    if (curPos < 0) return;
+    const target = vis[curPos];
     setFocusCard(target);
     setDecision(Number(target.dataset.idx), 'retain');
   }}
@@ -1256,6 +1358,10 @@ window.addEventListener('pagehide', saveDraft);
 window.addEventListener('beforeunload', saveDraft);
 function exportCsv() {{
   saveDraft();
+  if (ROWS.some(row => row.decision === 'pending')) {{
+    jumpToPending(true);
+    return;
+  }}
   const rev = document.getElementById('reviewer').value.trim();
   if (!rev) {{ alert('Please enter Reviewer name before exporting.'); return; }}
   const cols = ['unit_key','recording_id','unit_id','auto_tier','decision','reviewer','note','quality_metrics_sha256','curation_policy_sha256'];
@@ -1271,6 +1377,7 @@ function exportCsv() {{
   a.click();
 }}
 loadDraft();
+refreshPreviews();
 updateCounts();
 </script>
 </body>
@@ -1378,7 +1485,7 @@ def import_phy_curation(
 
     candidates = (
         metrics.loc[metrics["auto_tier"].astype(str).isin(set(retained_tiers))].copy()
-        if not metrics.empty and "auto_tier" in metrics.columns
+        if "auto_tier" in metrics.columns
         else pd.DataFrame()
     )
 

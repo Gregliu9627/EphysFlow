@@ -1460,6 +1460,10 @@ def test_r6_p2_report_marks_stale_recipes_pending_rerun_after_bundle_relock(tmp_
     md1 = (deriv / "methods_draft.md").read_text(encoding="utf-8")
     assert "Completed standard downstream recipes: repeated-stim." in md1
 
+    assert "data:image/png;base64," in (deriv / "summary_report.html").read_text()
+    for ext in ("png", "svg", "pdf", "csv"):
+        assert (deriv / "report_figures" / f"presentations.{ext}").stat().st_size > 50
+
     # Change stimulus times from 8, 18 s -> 9, 19 s and re-lock (precheck -> resume) WITHOUT re-running repeated-stim!
     sheets2 = read_excel_workbook(sheet_path)
     sheets2["Events"] = pd.DataFrame(
@@ -1479,6 +1483,8 @@ def test_r6_p2_report_marks_stale_recipes_pending_rerun_after_bundle_relock(tmp_
     assert "Completed standard downstream recipes: none yet." in md2
     assert "Outdated recipes pending re-run against current bundle_lock.json: repeated-stim." in md2
     assert '<div class="k">Completed Recipes</div><div class="v">0</div>' in html2
+    assert "report_figures/presentations." not in html2
+    assert not list((deriv / "report_figures").glob("presentations.*"))
     assert "PENDING RE-RUN" in html2
 
     # Once repeated-stim is re-run against the new bundle_lock.json, report lists it as completed again!
@@ -3006,6 +3012,8 @@ def test_r15_p1_resume_on_legacy_band_tables_preserves_legacy_algorithm_version_
     legacy_sha = full_sha256(bp_pq)
     pre_mf_p = deriv / "qc_precheck_manifest.json"
     pre_mf = json.loads(pre_mf_p.read_text(encoding="utf-8"))
+    pre_mf["extra"].pop("precheck_schema")
+    pre_mf["extra"].pop("precheck_manifests_sha256")
     pre_mf["extra"].pop("lfp_band_algorithm_version", None)
     pre_mf["extra"].pop("lfp_band_integration_algorithm", None)
     pre_mf_p.write_text(json.dumps(pre_mf, indent=2), encoding="utf-8")
@@ -3259,12 +3267,7 @@ def test_r16_p1_tied_cross_recording_epoch_starts_require_explicit_phase_order_n
 def test_r16_p2_legacy_aperiodic_without_fit_range_verifies_from_locked_bundle_or_marks_unknown(
     tmp_path: Path,
 ) -> None:
-    """When a legacy locked bundle's `lfp_aperiodic.parquet` lacks fit-range columns:
-    - On a 64 Hz LFP recording (locked `lfp_sampling_rate_hz == 64.0`), `resolve_aperiodic_fit_labels(..., bundle=bundle)`
-      and `lfp-spectral` MUST label it `'aperiodic_1_32Hz'` (NEVER `'aperiodic_1_45Hz'`);
-    - When sampling rate / Nyquist cannot be verified from locked info (e.g. `bundle=None`, or separate LFP stream
-      with blank `lfp_sampling_rate_hz` and legacy band table lacking `nyquist_hz`), it MUST return
-      `'aperiodic_range_unknown'` (NEVER `'aperiodic_1_45Hz'`)."""
+    """A legacy spectrum with no verified fit bounds remains unknown, even at a known Nyquist."""
     from types import SimpleNamespace
 
     from ephysflow.lfp import resolve_aperiodic_fit_labels
@@ -3283,7 +3286,7 @@ def test_r16_p2_legacy_aperiodic_without_fit_range_verifies_from_locked_bundle_o
     )
     assert resolve_aperiodic_fit_labels(legacy_ap, bundle=unverifiable_bundle).tolist() == ["aperiodic_range_unknown"]
 
-    # 3. End-to-end legacy 64 Hz locked bundle -> verified 1-32 Hz in `lfp-spectral` (NEVER 1-45 Hz!)
+    # 3. A known 64 Hz sampling rate alone cannot establish which bins were fitted.
     raw_dir = tmp_path / "raw_64_leg"
     raw_dir.mkdir()
     proj_dir = tmp_path / "proj_64_leg"
@@ -3324,6 +3327,17 @@ def test_r16_p2_legacy_aperiodic_without_fit_range_verifies_from_locked_bundle_o
     old_bp.to_parquet(bp_pq, index=False)
     old_bp.to_csv(bp_csv, index=False)
 
+    import json
+
+    # A current seal must reject these edits. Only the legacy non-PLX format
+    # predating the product inventory can legitimately carry the old tables.
+    rejected = runner.invoke(app, ["resume", str(proj_dir)])
+    assert rejected.exit_code != 0 and "modified QC/LFP products" in str(rejected.exception)
+    seal = deriv / "qc_precheck_manifest.json"
+    legacy = json.loads(seal.read_text(encoding="utf-8"))
+    legacy["extra"].pop("precheck_schema")
+    legacy["extra"].pop("precheck_manifests_sha256")
+    seal.write_text(json.dumps(legacy), encoding="utf-8")
     assert runner.invoke(app, ["resume", str(proj_dir)]).exit_code == 0
     r_spec = runner.invoke(app, ["analyze", str(proj_dir), "--recipe", "lfp-spectral"])
     assert r_spec.exit_code == 0, r_spec.output

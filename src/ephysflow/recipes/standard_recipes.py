@@ -33,6 +33,7 @@ from ..downstream import (
     trial_label_sort_key,
 )
 from ..paths import run_manifest_path, safe_slug
+from ..downstream import publication
 from ..provenance import full_sha256, staged_output_transaction, write_run_manifest
 
 
@@ -126,6 +127,7 @@ def _collect_recipe_inventory(out: Path) -> tuple[list[str], dict[str, str]]:
     rels: list[str] = []
     hashes: dict[str, str] = {}
     candidates = list(out.glob("*.parquet")) + list(out.glob("*.csv"))
+    candidates.extend(out.glob("publication_*.json"))
     if (out / "recipe_summary.json").is_file():
         candidates.append(out / "recipe_summary.json")
     fig_dir = out / "figures"
@@ -145,6 +147,19 @@ AVAILABLE_RECIPES = (
     "phenotype-compare",
     "lfp-spectral",
 )
+
+
+def _concat_event_parts(parts: list[pd.DataFrame]) -> pd.DataFrame:
+    """Keep the event schema for empty cohorts without coercing populated tables to object."""
+    populated = [part for part in parts if not part.empty]
+    if populated:
+        return pd.concat(populated, ignore_index=True)
+    return parts[0].iloc[:0].copy() if parts else pd.DataFrame()
+
+
+def _count_label(counts: pd.Series) -> str:
+    lo, hi = int(counts.min()), int(counts.max())
+    return f"n={lo}" if lo == hi else f"n={lo}–{hi}"
 
 
 def _render_group_box_figure(
@@ -181,6 +196,8 @@ def _render_group_box_figure(
         for gi, grp in enumerate(groups):
             color = palette[gi % len(palette)]
             sub_g = animal_df.loc[animal_df["group"].astype(str) == grp] if "group" in animal_df.columns else animal_df
+            counts = pd.to_numeric(sub_g[y_col], errors="coerce").groupby(sub_g[x_col].astype(str)).count()
+            legend = f"{grp} ({_count_label(counts.reindex(labels, fill_value=0))})"
             for li, lab in enumerate(labels):
                 vals = pd.to_numeric(sub_g.loc[sub_g[x_col].astype(str) == lab, y_col], errors="coerce").dropna().to_numpy(float)
                 if vals.size == 0:
@@ -197,8 +214,9 @@ def _render_group_box_figure(
                     edgecolor="white",
                     linewidth=0.5,
                     zorder=3,
-                    label=grp if li == 0 else None,
+                    label=legend,
                 )
+                legend = None
 
         ax.axhline(0.0, color="#64748b", linestyle="--", linewidth=0.9, alpha=0.6)
         if len(labels) <= 25:
@@ -217,7 +235,7 @@ def _render_group_box_figure(
         fig.tight_layout()
         for ext in ("png", "svg"):
             target = fig_dir / f"{stem}.{ext}"
-            fig.savefig(target)
+            fig.savefig(target, bbox_inches="tight", pad_inches=0.1)
             saved.append(str(target))
         plt.close(fig)
         return saved
@@ -332,17 +350,19 @@ def _render_evoked_psth_and_delta_figure(
                 continue
             stat_p = (
                 sub_p.groupby("bin_center_s", observed=True)["firing_rate_hz"]
-                .agg(["mean", "sem"])
+                .agg(["mean", "sem", "count"])
                 .reset_index()
                 .sort_values("bin_center_s")
             )
             t_x = stat_p["bin_center_s"].to_numpy(float)
             m_y = stat_p["mean"].to_numpy(float)
-            se_y = stat_p["sem"].fillna(0.0).to_numpy(float)
-            ax_l.plot(t_x, m_y, color=color, linewidth=1.8, label=grp)
-            ax_l.fill_between(t_x, m_y - se_y, m_y + se_y, color=color, alpha=0.18)
+            se_y = stat_p["sem"].to_numpy(dtype=float, na_value=np.nan)
+            label = f"{grp} ({_count_label(stat_p['count'])})"
+            ax_l.plot(t_x, m_y, color=color, linewidth=1.8, label=label)
+            if np.isfinite(se_y).any():
+                ax_l.fill_between(t_x, m_y - se_y, m_y + se_y, color=color, alpha=0.18)
         ax_l.set_xlabel("Time Relative to Event Onset (s)")
-        ax_l.set_ylabel("Firing Rate (Hz, Animal Mean ± SEM)")
+        ax_l.set_ylabel("Mean firing rate (Hz)")
         ax_l.set_title(f"PSTH ({event_name})", fontsize=10.5, fontweight="bold")
         ax_l.spines["top"].set_visible(False)
         ax_l.spines["right"].set_visible(False)
@@ -371,7 +391,9 @@ def _render_evoked_psth_and_delta_figure(
         ax_r.set_title("Animal-Level Delta", fontsize=10.5, fontweight="bold")
         ax_r.spines["top"].set_visible(False)
         ax_r.spines["right"].set_visible(False)
-        fig.tight_layout()
+        fig.text(0.5, 0.015, "All available animals per bin or label. Shading shows SEM for n ≥ 2. "
+                 "Paired comparisons use complete pairs only.", ha="center", fontsize=8)
+        fig.tight_layout(rect=(0, 0.055, 1, 1))
         for ext in ("png", "svg"):
             target = fig_dir / f"{stem}.{ext}"
             fig.savefig(target, dpi=200, bbox_inches="tight")
@@ -443,9 +465,9 @@ def _run_evoked_psth(
         sum_parts.append(su_df)
         psth_parts.append(ps_df)
 
-    trials_df = pd.concat(trial_parts, ignore_index=True) if trial_parts else pd.DataFrame()
-    unit_sum_df = pd.concat(sum_parts, ignore_index=True) if sum_parts else pd.DataFrame()
-    psth_df = pd.concat(psth_parts, ignore_index=True) if psth_parts else pd.DataFrame()
+    trials_df = _concat_event_parts(trial_parts)
+    unit_sum_df = _concat_event_parts(sum_parts)
+    psth_df = _concat_event_parts(psth_parts)
 
     inf_engine = SubjectInferenceEngine(
         bundle.recordings,
@@ -491,8 +513,14 @@ def _run_evoked_psth(
         response_start_s=response_start_s,
         response_stop_s=response_stop_s,
     )
+    figs = publication.save(
+        out_dir, "population", publication.population,
+        psth_df, unit_sum_df, animal_df, bundle.recordings, [event_name],
+        (baseline_start_s, baseline_stop_s, response_start_s, response_stop_s),
+        sources=["unit_psth_curves", "unit_event_summary", "animal_event_summary"],
+    ) + figs
     n_early_blanked = (
-        int(trials_df["early_phasic_window_blanked"].fillna(False).astype(bool).sum())
+        int(trials_df["early_phasic_window_blanked"].astype("boolean").sum())
         if (not trials_df.empty and "early_phasic_window_blanked" in trials_df.columns)
         else 0
     )
@@ -578,7 +606,7 @@ def _run_repeated_stim(
             tr_df = tr_df.assign(entity_type=ent_tag)
         trial_parts.append(tr_df)
 
-    trials_df = pd.concat(trial_parts, ignore_index=True) if trial_parts else pd.DataFrame()
+    trials_df = _concat_event_parts(trial_parts)
     if not trials_df.empty:
         trials_df["trial_label"] = trials_df["trial_index"].map(lambda i: f"trial_{int(i) + 1:02d}")
     inf_engine = SubjectInferenceEngine(
@@ -667,6 +695,11 @@ def _run_repeated_stim(
         title=f"Repeated-Stimulus Sensitization / Habituation ({event_name})",
         y_label="Response - Baseline (Hz)",
     )
+    figs = publication.save(
+        out_dir, "adaptation", publication.adaptation,
+        trials_df, animal_trial_df, unit_slopes_df, bundle.recordings, event_name,
+        sources=["unit_repeated_trials", "animal_trial_trajectory", "unit_adaptation_slopes"],
+    ) + figs
     mixed_sua_mua_rep = bool(
         mua_fallback_recs and len(mua_fallback_recs) < len(bundle.recording_ids)
     )
@@ -824,6 +857,11 @@ def _run_phase_pharmacology(
         title="Phase Firing Rate Across Biological Replicates",
         y_label="Firing Rate (Hz)",
     )
+    figs = publication.save(
+        out_dir, "phases", publication.phases,
+        unit_phase_df, animal_phase_df, phases,
+        sources=["unit_phase_rates", "animal_phase_summary"],
+    ) + figs
     return {
         "recipe": "phase-pharmacology",
         "inference_level": inference_level,
@@ -972,6 +1010,11 @@ def _run_phenotype_compare(
         title="Waveform Phenotype Composition (0%-Preserving Animal Fractions)",
         y_label="Fraction of Curated Units per Animal",
     )
+    figs = publication.save(
+        out_dir, "phenotype", publication.phenotype,
+        assigned_df, comp_df,
+        sources=["unit_waveform_phenotypes", "animal_phenotype_composition"],
+    ) + figs
     out_summary = {
         "recipe": "phenotype-compare",
         "inference_level": inference_level,
@@ -1161,6 +1204,11 @@ def _run_lfp_spectral(
         title="LFP Relative Band Power (Animal-Level)",
         y_label="Relative Band Power Fraction" if plot_y == "band_power_fraction" else "Band Power (uV^2)",
     )
+    figs = publication.save(
+        out_dir, "spectral", publication.spectral,
+        animal_bp,
+        sources=["lfp_band_power_animal"],
+    ) + figs
     return {
         "recipe": "lfp-spectral",
         "inference_level": inference_level,

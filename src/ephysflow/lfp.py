@@ -532,6 +532,7 @@ def multitaper_psd_clean_spans(
     step_sec: float = 1.0,
     nw: float = 3.0,
     ktap: int = 5,
+    exposure: dict[str, Any] | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Duration-weighted DPSS multitaper PSD strictly inside contiguous clean spans."""
     nwin = max(64, int(round(float(window_sec) * sf)))
@@ -541,6 +542,7 @@ def multitaper_psd_clean_spans(
     freqs = np.fft.rfftfreq(nwin, d=1.0 / sf)
     psd_sum = np.zeros(freqs.size, dtype=np.float64)
     n_wins = 0
+    used_samples = 0
     for s, e in clean_spans:
         i0 = max(0, int(round(s * sf)))
         i1 = min(n_samples, int(round(e * sf)))
@@ -549,6 +551,7 @@ def multitaper_psd_clean_spans(
         seg = np.asarray(sig1d[i0:i1], dtype=np.float64)
         if not np.all(np.isfinite(seg)):
             continue
+        used_samples += seg.size
         for off in range(0, seg.size - nwin + 1, nstep):
             w = seg[off : off + nwin]
             w = w - float(np.mean(w))
@@ -563,6 +566,8 @@ def multitaper_psd_clean_spans(
             n_wins += 1
     if n_wins <= 0:
         return np.empty(0, dtype=float), np.empty(0, dtype=float)
+    if exposure is not None:
+        exposure.update(psd_span_duration_s=used_samples / sf, n_psd_windows=n_wins)
     return freqs, psd_sum / float(n_wins)
 
 
@@ -577,6 +582,7 @@ def _psd_clean_spans_with_method(
     dpss_step_sec: float = 1.0,
     dpss_nw: float = 3.0,
     dpss_ktap: int = 5,
+    exposure: dict[str, Any] | None = None,
 ) -> tuple[np.ndarray, np.ndarray, str]:
     """Duration-weighted Welch or DPSS multitaper PSD strictly inside contiguous clean spans, with estimator label."""
     req = str(psd_method or "welch").strip().lower()
@@ -589,6 +595,7 @@ def _psd_clean_spans_with_method(
             step_sec=dpss_step_sec,
             nw=dpss_nw,
             ktap=dpss_ktap,
+            exposure=exposure,
         )
         if f_mt.size:
             return f_mt, p_mt, "multitaper"
@@ -597,6 +604,7 @@ def _psd_clean_spans_with_method(
     freqs_ref: np.ndarray | None = None
     weighted_sum: np.ndarray | None = None
     total_weight = 0.0
+    n_windows = 0
     for s, e in clean_spans:
         i0 = max(0, int(round(s * sf)))
         i1 = min(n_samples, int(round(e * sf)))
@@ -606,6 +614,7 @@ def _psd_clean_spans_with_method(
         if not np.all(np.isfinite(seg)):
             continue
         f, pxx = signal.welch(seg, fs=sf, nperseg=nperseg, noverlap=nperseg // 2)
+        n_windows += 1 + (seg.size - nperseg) // (nperseg - nperseg // 2)
         w = float(i1 - i0)
         if freqs_ref is None:
             freqs_ref = f
@@ -616,6 +625,8 @@ def _psd_clean_spans_with_method(
     if freqs_ref is None or weighted_sum is None or total_weight <= 0:
         return np.empty(0, dtype=float), np.empty(0, dtype=float), "unestimable"
     method_used = "welch_fallback_short_span" if req == "multitaper" else "welch"
+    if exposure is not None:
+        exposure.update(psd_span_duration_s=total_weight / sf, n_psd_windows=n_windows)
     return freqs_ref, weighted_sum / total_weight, method_used
 
 
@@ -695,6 +706,7 @@ def integrate_band_power(
     bands: Mapping[str, tuple[float, float]],
     *,
     total_range_hz: tuple[float, float] = (1.0, 100.0),
+    sampling_rate_hz: float | None = None,
 ) -> list[dict[str, Any]]:
     """Integrate `[lo, hi]` bands over the piecewise-linear PSD + unit-invariant `band_power_fraction`.
 
@@ -703,6 +715,8 @@ def integrate_band_power(
     Bands or total-power ranges extending beyond the measurable spectrum (e.g., Nyquist)
     are explicitly marked `band_fully_covered=False` / `total_range_fully_covered=False`
     and emit `NaN` rather than silently clipping and misreporting a partial range.
+    For odd FFT lengths the final bin is below Nyquist. Pass the sample rate to
+    distinguish them. Spectrum-only calls retain the historical upper-bin estimate.
     """
     f = np.asarray(freqs, dtype=float)
     p = np.asarray(psd, dtype=float)
@@ -751,7 +765,8 @@ def integrate_band_power(
                 "band": str(name),
                 "band_lo_hz": lo_f,
                 "band_hi_hz": hi_f,
-                "nyquist_hz": f_max,
+                "nyquist_hz": f_max if sampling_rate_hz is None else float(sampling_rate_hz) / 2.0,
+                "spectrum_max_hz": f_max,
                 "band_fully_covered": band_covered,
                 "total_range_fully_covered": total_covered,
                 "band_power": bp,
@@ -869,6 +884,7 @@ def fit_aperiodic_1f(
     hi_hz: float = 45.0,
     exclude_freqs_hz: Sequence[float] = (),
     exclude_half_width_hz: float = 2.0,
+    sampling_rate_hz: float | None = None,
 ) -> dict[str, Any]:
     """Robust log-log aperiodic (1/f) offset and exponent decomposition with log-spacing & notch protection."""
     req_lo = float(lo_hz)
@@ -908,7 +924,8 @@ def fit_aperiodic_1f(
             "requested_fit_hi_hz": req_hi,
             "fit_lo_hz": act_lo,
             "fit_hi_hz": act_hi,
-            "nyquist_hz": f_max,
+            "nyquist_hz": f_max if sampling_rate_hz is None else float(sampling_rate_hz) / 2.0,
+            "spectrum_max_hz": f_max,
             "fit_range_fully_covered": full_cov,
             "n_fit_bins": n_bins,
             "aperiodic_fit_range": range_label,
@@ -964,7 +981,8 @@ def fit_aperiodic_1f(
         "requested_fit_hi_hz": req_hi,
         "fit_lo_hz": act_lo,
         "fit_hi_hz": act_hi,
-        "nyquist_hz": f_max,
+        "nyquist_hz": f_max if sampling_rate_hz is None else float(sampling_rate_hz) / 2.0,
+        "spectrum_max_hz": f_max,
         "fit_range_fully_covered": full_cov,
         "n_fit_bins": n_bins,
         "aperiodic_fit_range": range_label,
@@ -3357,10 +3375,12 @@ def compute_recording_lfp_products(
     bp_rows: list[dict[str, Any]] = []
     ap_rows: list[dict[str, Any]] = []
     for ci, ch in enumerate(ch_list):
+        exposure: dict[str, Any] = {}
         f, pxx, psd_used = _psd_clean_spans_with_method(
             lfp_2d[:, ci],
             sf,
             clean_spans_by_channel.get(ch, []),
+            exposure=exposure,
             nperseg_sec=nperseg_sec,
             psd_method=psd_method,
             dpss_window_sec=float(d_cfg.get("dpss_window_sec", 6.0)),
@@ -3369,9 +3389,9 @@ def compute_recording_lfp_products(
             dpss_ktap=int(d_cfg.get("dpss_ktap", 5)),
         )
         if f.size:
-            for br in integrate_band_power(f, pxx, bands):
-                bp_rows.append({"recording_id": str(recording_id), "channel_id": ch, **br, "psd_method_used": psd_used})
-            ap = fit_aperiodic_1f(f, pxx, exclude_freqs_hz=notched_freqs_hz)
+            for br in integrate_band_power(f, pxx, bands, sampling_rate_hz=sf):
+                bp_rows.append({"recording_id": str(recording_id), "channel_id": ch, **br, **exposure, "psd_method_used": psd_used})
+            ap = fit_aperiodic_1f(f, pxx, exclude_freqs_hz=notched_freqs_hz, sampling_rate_hz=sf)
             ap_rows.append({"recording_id": str(recording_id), "channel_id": ch, **ap, "psd_method_used": psd_used})
 
     # Vectorized multi-span pairwise LFP coupling across ALL valid jointly-clean spans per pair
@@ -3547,9 +3567,10 @@ def compute_epoch_lfp_band_power(
 
     cols = [
         "recording_id", "epoch_id", "phase", "channel_id", "band",
-        "band_lo_hz", "band_hi_hz", "nyquist_hz", "band_fully_covered",
+        "band_lo_hz", "band_hi_hz", "nyquist_hz", "spectrum_max_hz", "band_fully_covered",
         "total_range_fully_covered", "band_power", "band_power_fraction",
         "covered_band_power_fraction", "total_power_1_100", "valid_duration_s",
+        "psd_span_duration_s", "n_psd_windows",
         "psd_method_used",
     ]
     if epochs_df is None or epochs_df.empty or lfp_2d.size == 0 or not channel_ids:
@@ -3574,10 +3595,12 @@ def compute_epoch_lfp_band_power(
             val_dur = total_interval_duration(ep_spans)
             if val_dur < float(nperseg_sec):
                 continue
+            exposure = {}
             f, pxx, psd_used = _psd_clean_spans_with_method(
                 lfp_2d[:, ci],
                 sf,
                 ep_spans,
+                exposure=exposure,
                 nperseg_sec=nperseg_sec,
                 psd_method=psd_method,
                 dpss_window_sec=float(d_cfg.get("dpss_window_sec", 6.0)),
@@ -3586,7 +3609,7 @@ def compute_epoch_lfp_band_power(
                 dpss_ktap=int(d_cfg.get("dpss_ktap", 5)),
             )
             if f.size:
-                for br in integrate_band_power(f, pxx, bands):
+                for br in integrate_band_power(f, pxx, bands, sampling_rate_hz=sf):
                     rows.append(
                         {
                             "recording_id": str(recording_id),
@@ -3595,6 +3618,7 @@ def compute_epoch_lfp_band_power(
                             "channel_id": ch,
                             **br,
                             "valid_duration_s": float(val_dur),
+                            **exposure,
                             "psd_method_used": psd_used,
                         }
                     )
@@ -3619,6 +3643,7 @@ def compute_spike_field_ppc(
     min_spikes: int = 10,
     prefer_other_channel_in_region: bool = True,
     lfp_source_domain: str = "WBC",
+    tetrode_groups: Mapping[str, Sequence[str]] | None = None,
 ) -> pd.DataFrame:
     """Section B: Unbiased Vinck et al. (2010) Spike-Field Pairwise Phase Consistency from locked LFP traces.
 
@@ -3626,6 +3651,9 @@ def compute_spike_field_ppc(
     phase cancellation) hierarchically: same-region other channel -> same channel (including bipolar
     constituents) -> same brain region -> recording-wide fallback. Slices strictly to paired channels
     and streams one band at a time so 384-ch x 2h recordings use <3 GiB RAM instead of >140 GiB.
+
+    For wideband-derived LFP, compare distances within a declared tetrode only.
+    Local wire coordinates can be identical on physically separate tetrodes.
     """
     from .intervals import intersect_intervals, mask_times_to_intervals
 
@@ -3755,7 +3783,27 @@ def compute_spike_field_ppc(
             return (float(np.mean([p[0] for p in pts])), float(np.mean([p[1] for p in pts])))
         return None
 
+    wire_group: dict[str, str] = {}
+    if lfp_dom_norm == "WBC" and tetrode_groups:
+        for group, wires in tetrode_groups.items():
+            for wire in wires:
+                cid = str(wire).strip()
+                if cid in wire_group:
+                    raise ValueError(f"Ambiguous tetrode membership for channel {cid!r}")
+                wire_group[cid] = str(group)
+
     def _select_nearest_single(candidates: list[str], anchor_ch: str, anchor_idx: int | None) -> str:
+        if anchor_ch in wire_group:
+            group = wire_group[anchor_ch]
+            local = [
+                c for c in candidates
+                if all(wire_group.get(part) == group for part in constituents_by_lfp[c])
+            ]
+            # Preserve the pairing hierarchy when no candidate in this tier is
+            # local. Stream order breaks ties without comparing unrelated frames.
+            if not local:
+                return candidates[0]
+            candidates = local
         if len(candidates) == 1:
             return candidates[0]
         anchor_xy = _ch_xy(anchor_ch) if anchor_ch else None

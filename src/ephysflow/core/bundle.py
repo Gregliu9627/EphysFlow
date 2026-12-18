@@ -14,7 +14,7 @@ import hashlib
 import json
 import math
 from pathlib import Path
-from typing import Any
+from typing import Any, Mapping, Sequence
 
 import numpy as np
 import pandas as pd
@@ -22,6 +22,7 @@ import pandas as pd
 from .. import __version__
 from ..contracts import read_table, validate_analysis_contracts, write_table_pair
 from ..intervals import domain_masks_for_recording, mask_times_to_intervals, subtract_intervals
+from ..precheck_integrity import PRECHECK_SCHEMA, require_precheck_products
 from ..lfp import (
     LFP_BAND_ALGORITHM_VERSION,
     LFP_BAND_INTEGRATION_ALGORITHM,
@@ -32,8 +33,8 @@ from ..lfp import (
 )
 from ..paths import (
     AUTOMATIC_METRICS_NAME,
-    BUNDLE_LOCK_NAME,
-    CURATED_METRICS_NAME,
+    BUNDLE_LOCK_NAME as BUNDLE_LOCK_NAME,
+    CURATED_METRICS_NAME as CURATED_METRICS_NAME,
     EFFECTIVE_CHANNEL_QC_NAME,
     RecordingLayout,
     bundle_lock_path,
@@ -113,7 +114,8 @@ def compute_effective_qc_drift_lfp_sha256(pipeline_cfg: Mapping[str, Any]) -> st
     """Compute canonical SHA-256 of effective QC + drift_audit + LFP config after default inheritance."""
     filt_cfg = pipeline_cfg.get("filtering") or {}
     filt_spike_low = float(filt_cfg.get("spike_low_hz", 300.0))
-    eff_qc = dict(pipeline_cfg.get("qc") or {})
+    from ..neuropixels_qc import effective_qc
+    eff_qc = effective_qc(pipeline_cfg)
     if eff_qc.get("spike_low_hz") is None:
         eff_qc["spike_low_hz"] = filt_spike_low
     eff_drift = dict(pipeline_cfg.get("drift_audit") or {})
@@ -491,6 +493,10 @@ class CanonicalEphysBundle:
         )
 
         meta = lock_payload["metadata"]
+        self.tetrode_groups: dict[str, list[str]] = {}
+        if "hardware_topology" in meta and (self.electrode_type == "tetrode" or self.sorting_mode == "tetrode"):
+            topology = self.derivatives / meta["hardware_topology"]["relpath"]
+            self.tetrode_groups = json.loads(topology.read_text(encoding="utf-8")).get("tetrode_groups") or {}
         self.recordings: pd.DataFrame = read_table(self.derivatives / meta["recordings"]["relpath"])
         self.events: pd.DataFrame = (
             read_table(self.derivatives / meta["events"]["relpath"])
@@ -580,6 +586,16 @@ class CanonicalEphysBundle:
             raise FileNotFoundError(f"Missing bad_intervals for {recording_id!r}; refusing to assume zero artifacts.")
         return df
 
+    def pair_review(self, recording_id: str) -> dict | None:
+        """Only expose the record pinned in this lock, never an unsigned neighbouring file."""
+        path = self._artifact_path(recording_id, "pair_review")
+        pin = self.entry(recording_id).get("pair_review_sha256")
+        if path is None and pin is None:
+            return None
+        if path is None or not path.is_file() or full_sha256(path) != pin:
+            raise ValueError(f"Missing or changed pair review for {recording_id!r}")
+        return json.loads(path.read_text(encoding="utf-8"))
+
     def clean_interval_map(self, recording_id: str) -> pd.DataFrame:
         df = self._read_cached_table(recording_id, "clean_interval_map")
         if df is None:
@@ -621,13 +637,39 @@ class CanonicalEphysBundle:
             return pd.DataFrame()
         return read_table(p)
 
+    def _spectrum_table(self, recording_id: str, key: str) -> pd.DataFrame | None:
+        """Disambiguate older FFT-bin labels without rewriting locked data or extrapolating power."""
+        p = self._artifact_path(recording_id, key)
+        if p is None or not p.is_file():
+            return None
+        table = read_table(p)
+        if "nyquist_hz" not in table or "spectrum_max_hz" in table or table.empty:
+            return table
+        # Earlier tables stored the last frequency bin in nyquist_hz. Only use
+        # the actual decimated sampling rate, never the nominal/raw stream rate.
+        trace = self._artifact_path(recording_id, "lfp_trace_1khz")
+        if trace is None or not trace.is_file():
+            return table
+        with np.load(trace, allow_pickle=False) as npz:
+            if "fs_hz" not in npz:
+                return table
+            fs = float(np.asarray(npz["fs_hz"]).reshape(-1)[0])
+        if not np.isfinite(fs) or fs <= 0:
+            raise ValueError(f"Invalid locked LFP sampling rate for {recording_id}")
+        table["spectrum_max_hz"] = table["nyquist_hz"]
+        table["nyquist_hz"] = fs / 2.0
+        return table
+
     def lfp_band_power(self, recording_id: str) -> pd.DataFrame | None:
-        p = self._artifact_path(recording_id, "lfp_band_power")
+        return self._spectrum_table(recording_id, "lfp_band_power")
+
+    def lfp_notch_sensitivity(self, recording_id: str) -> pd.DataFrame | None:
+        """Read matched on/off power estimates from the frozen QC products."""
+        p = self._artifact_path(recording_id, "lfp_notch_sensitivity")
         return read_table(p) if (p is not None and p.is_file()) else None
 
     def lfp_aperiodic(self, recording_id: str) -> pd.DataFrame | None:
-        p = self._artifact_path(recording_id, "lfp_aperiodic")
-        return read_table(p) if (p is not None and p.is_file()) else None
+        return self._spectrum_table(recording_id, "lfp_aperiodic")
 
     def lfp_coupling(self, recording_id: str) -> pd.DataFrame | None:
         p = self._artifact_path(recording_id, "lfp_coupling")
@@ -696,8 +738,7 @@ class CanonicalEphysBundle:
         return dict(out)
 
     def lfp_epoch_band_power(self, recording_id: str) -> pd.DataFrame | None:
-        p = self._artifact_path(recording_id, "lfp_epoch_band_power")
-        return read_table(p) if (p is not None and p.is_file()) else None
+        return self._spectrum_table(recording_id, "lfp_epoch_band_power")
 
     def lfp_state_windows(self, recording_id: str) -> pd.DataFrame | None:
         p = self._artifact_path(recording_id, "lfp_state_windows")
@@ -1015,6 +1056,7 @@ class CanonicalEphysBundle:
             min_spikes=int(min_spikes),
             prefer_other_channel_in_region=bool(prefer_other_channel_in_region),
             lfp_source_domain=self.lfp_source_domain(rid),
+            tetrode_groups=self.tetrode_groups,
         )
 
     def drift_summary(self, recording_id: str) -> dict[str, Any] | None:
@@ -1077,6 +1119,7 @@ def freeze_canonical_bundle(
         if (meta_dir / fname).is_file()
     )
     pre_extra = pre_manifest.get("extra") or {}
+    require_precheck_products(root, pre_extra)
     exp_meta_files = sorted(pre_extra.get("present_metadata_files") or [])
     if stale_pre or (exp_meta_files and cur_meta_files != exp_meta_files):
         raise RuntimeError(
@@ -1250,6 +1293,18 @@ def freeze_canonical_bundle(
                 f"Raw WBC recording for {rid!r} changed or disappeared since `ephys upstream` "
                 f"({stale_sort_in}); re-run `ephys upstream` and manual SUA review."
             )
+        from ..sua_quality import quality_policy
+        recorded_policy = (sort_manifest.get("extra") or {}).get("quality_policy")
+        expected_policy = quality_policy(electrode_type, pipe_resolved.get("quality") or {})
+        needs_evidence = expected_policy["profile"] == "neuropixels" or (
+            expected_policy["profile"] == "microwire" and sorter != "mock_threshold"
+        )
+        if (recorded_policy is not None or needs_evidence) and recorded_policy != expected_policy:
+            raise RuntimeError(f"Quality policy changed for {rid!r}. Rerun upstream and review.")
+        from ..neuropixels import diagnostics_valid
+        if ((needs_evidence and sort_manifest["extra"].get("sorter_name") != sorter)
+                or not diagnostics_valid(lay.sorting, sort_manifest.get("extra") or {})):
+            raise RuntimeError(f"{rid}: Automatic review evidence missing or changed. Run upstream and review again.")
         recorded_bind = (sort_manifest.get("extra") or {}).get("sorting_provenance_binding")
         if not isinstance(recorded_bind, dict):
             raise RuntimeError(
@@ -1370,6 +1425,13 @@ def freeze_canonical_bundle(
         q_auto = lay.sorting / AUTOMATIC_METRICS_NAME
         if not q_auto.is_file():
             raise FileNotFoundError(f"Missing automatic sorting metrics for {rid!r} at {q_auto}")
+        from ..pair_review import NAME as pair_name, PIN as pair_pin, inspect_state, check_roster, verify_screen
+        pair_extra = sort_manifest.get("extra") or {}
+        pair_state = inspect_state(lay.sorting, pair_extra, require_resolved=True)
+        automatic_units = read_table(q_auto)
+        check_roster(automatic_units, pair_state, pair_extra.get(pair_pin), rid)
+        if pair_state:
+            arts["pair_review"] = _record_file(root, lay.sorting / pair_name)
         cur_p, review_status = require_current_review(
             review_dir=lay.review,
             quality_metrics_path=q_auto,
@@ -1383,6 +1445,7 @@ def freeze_canonical_bundle(
         # and ALWAYS verify exact per-unit spike counts against curated_units['num_spikes']!
         raw_spikes_p = lay.sorting / "sorted_spikes_raw.parquet"
         cur_units_df = read_table(cur_p)
+        check_roster(cur_units_df, pair_state, pair_extra.get(pair_pin), rid)
         cur_keys = set(cur_units_df["unit_key"].astype(str)) if not cur_units_df.empty else set()
         if not raw_spikes_p.is_file():
             raise FileNotFoundError(
@@ -1403,6 +1466,7 @@ def freeze_canonical_bundle(
                 "refusing to lock bundle because exposure denominators would change."
             )
         cim_df = read_table(cim_p)
+        split_info = verify_screen(pair_extra, pair_state, automatic_units, sp_raw, cim_df)
         _validate_clean_interval_map_integrity(rid, cur_units_df, cim_df)
         arts["clean_interval_map"] = _record_file(root, cim_p)
 
@@ -1518,6 +1582,10 @@ def freeze_canonical_bundle(
                 stream_start_time_s=lfp_tr_t0,
                 min_spikes=int(pipe_resolved.get("lfp", {}).get("spike_field_min_spikes", 10)),
                 lfp_source_domain="LFP" if has_sep_lfp_cur else "WBC",
+                tetrode_groups=(
+                    hw_resolved.get("tetrode_groups")
+                    if electrode_type == "tetrode" or sorting_mode == "tetrode" else None
+                ),
             )
             if not ppc_df.empty:
                 write_table_pair(lay.lfp, "spike_field_ppc", ppc_df)
@@ -1544,6 +1612,7 @@ def freeze_canonical_bundle(
             ("waveform_templates", lay.sorting / "waveform_templates.parquet"),
             ("drift_summary", lay.drift_audit / "drift_audit_summary.json"),
             ("lfp_band_power", bp_p),
+            ("lfp_notch_sensitivity", lay.lfp / "lfp_notch_sensitivity.parquet"),
             ("lfp_aperiodic", lay.lfp / "lfp_aperiodic.parquet"),
             ("lfp_coupling", lay.lfp / "lfp_coupling.parquet"),
             ("event_pre_onset_phases", ph_p),
@@ -1592,6 +1661,12 @@ def freeze_canonical_bundle(
             "lfp_stop_time_s": lfp_stop_s,
             "n_usable_channels": int(qc_df["is_usable"].sum()) if "is_usable" in qc_df.columns else len(qc_df),
             "n_curated_sua_units": int(len(cur_units_df)),
+            "quality_policy": recorded_policy,
+            **split_info,
+            **({pair_pin: pair_extra[pair_pin]} if pair_state else {}),
+            "unit_scope": review_status.get("unit_scope","legacy"),
+            "retained_by_grade": review_status.get("retained_by_grade",{}),
+            "n_review_retained": int(review_status.get("n_review_retained",len(cur_units_df))),
             "manual_review_complete": True,
             "reviewers": review_status.get("reviewers", []),
             "artifacts": arts,
@@ -1626,6 +1701,7 @@ def freeze_canonical_bundle(
         "schema_version": 2,
         "locked_at": datetime.now(timezone.utc).isoformat(),
         "pipeline_version": __version__,
+        "precheck_schema": pre_extra.get("precheck_schema"),
         "lfp_band_algorithm_version": locked_lfp_ver,
         "lfp_band_integration_algorithm": locked_lfp_alg,
         "lfp_rereference_mode": str(pre_extra.get("lfp_rereference_mode", "none")),
@@ -1684,6 +1760,13 @@ def load_canonical_bundle(derivatives: str | Path, *, verify_hashes: bool = True
             for art_key, entry in (rec_info.get("artifacts") or {}).items():
                 _verify_file(root, entry, f"{rid}/{art_key}")
     bundle = CanonicalEphysBundle(root, payload, lock_fingerprint=lock_fp)
+    if payload.get("precheck_schema") != PRECHECK_SCHEMA and any(
+        bundle.recordings[col].astype(str).str.strip().str.lower().str.endswith(".plx").any()
+        for col in ("file_path", "wbc_file_path", "lfp_file_path") if col in bundle.recordings
+    ):
+        raise RuntimeError(
+            "Obsolete PLX timing and sample reader. Re-run precheck, upstream, manual review and resume."
+        )
     if verify_hashes:
         # Cross-verify clean_interval_map, spike integrity, AND exact phase<->event parity on every load
         for rid in bundle.recording_ids:
@@ -1693,6 +1776,22 @@ def load_canonical_bundle(derivatives: str | Path, *, verify_hashes: bool = True
             cim_p = bundle._artifact_path(rid, "clean_interval_map")
             cim_df = read_table(cim_p) if (cim_p is not None and cim_p.is_file()) else None
             cur_u = bundle.curated_units(rid)
+            from ..pair_review import PIN as pair_pin, check_roster, check_trains, check_summary
+            pair_path = bundle._artifact_path(rid, "pair_review")
+            pair_digest = bundle.entry(rid).get(pair_pin)
+            if pair_path is not None and rec_arts["pair_review"]["sha256"] != pair_digest:
+                raise RuntimeError(f"Wrong pair evidence hash for {rid!r}")
+            pair_state = bundle.pair_review(rid)
+            check_roster(cur_u, pair_state, pair_digest, rid)
+            check_summary(bundle.entry(rid), pair_state)
+            if "quality_grade" in cur_u.columns:
+                scope = bundle.entry(rid).get("unit_scope")
+                allowed = {"primary": ["A"], "extended": ["A", "B"]}.get(scope)
+                if allowed is None or not cur_u.quality_grade.isin(allowed).all():
+                    raise RuntimeError(f"Invalid quality grades for locked scope in {rid!r}.")
+                status_path = bundle._artifact_path(rid, "curation_status")
+                if status_path is None or json.loads(status_path.read_text())["unit_scope"] != scope:
+                    raise RuntimeError(f"Review and bundle analysis scopes disagree for {rid!r}.")
             _validate_clean_interval_map_integrity(rid, cur_u, cim_df)
 
             sp_p = bundle._artifact_path(rid, "sorted_unit_spikes")
@@ -1704,6 +1803,8 @@ def load_canonical_bundle(derivatives: str | Path, *, verify_hashes: bool = True
                 duration_s=bundle.recording_duration_s(rid),
                 clean_interval_map=cim_df,
             )
+            if pair_state:
+                check_trains({k: g.time_s for k, g in sp_df.groupby("unit_key")} if len(sp_df) else {}, pair_state)
             has_lfp_bp = bundle._artifact_path(rid, "lfp_band_power") is not None
             _validate_phase_table_matches_events(
                 rid,

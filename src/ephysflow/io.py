@@ -18,18 +18,17 @@ import re
 import threading
 import types
 from typing import Any, Iterator, Mapping, Sequence
-import warnings
 
 import numpy as np
 
-_PLEXON_RAWIO_CACHE: OrderedDict[tuple[str, int, int], Any] = OrderedDict()
+_PLEXON_RAWIO_CACHE: OrderedDict[tuple[str, int, int, int], Any] = OrderedDict()
 _PLEXON_CACHE_LOCK = threading.Lock()
 _PLEXON_PATCH_LOCK = threading.Lock()
 _PLEXON_CACHE_MAX = 2
 
 
 def _patch_plexon_rawio_tail_slice(neo_reader: Any) -> Any:
-    """Fix Neo <=0.14.x PlexonRawIO._get_analogsignal_chunk `border == 0 -> data[:-0]` tail-zeroing bug.
+    """Restore physical origins and index unequal PLX packets by their preceding sample counts.
 
     Also edge-holds any trailing 1-sample per-channel length delta (e.g. OmniPlex FP streams where
     native channel length is 1 sample shorter than stream length) without crashing or injecting zeros.
@@ -38,6 +37,35 @@ def _patch_plexon_rawio_tail_slice(neo_reader: Any) -> Any:
         return neo_reader
     if getattr(neo_reader, "_ephysflow_tail_patched", False):
         return neo_reader
+
+    # A block starts after all *preceding* samples. Some Neo releases instead
+    # add the current block length, shifting each transition in packet size.
+    blocks = getattr(neo_reader, "_data_blocks", {}).get(5, {})
+    for channel, blk in blocks.items():
+        if not len(blk):
+            continue
+        sizes = np.asarray(blk["size"], dtype=np.int64)
+        if np.any(sizes <= 0) or np.any(sizes % 2) or np.any(blk["pos"] < 0) or np.any(
+            blk["pos"] + sizes > neo_reader._memmap.size
+        ):
+            raise ValueError(f"Invalid or truncated PLX signal block on channel {channel}")
+        blk["cumsum"][0] = 0
+        np.cumsum(sizes[:-1] // 2, dtype=np.int64, out=blk["cumsum"][1:])
+
+    def _stream_start(self_nr: Any, block_index: int, seg_index: int, stream_index: int) -> float:
+        sid = self_nr.header["signal_streams"][stream_index]["id"]
+        ticks = {
+            int(blocks[int(ch["id"])]["timestamp"][0])
+            for ch in self_nr.header["signal_channels"] if ch["stream_id"] == sid
+        }
+        if len(ticks) != 1:
+            raise ValueError(f"PLX stream {sid} has inconsistent channel start times: {sorted(ticks)}")
+        clock = float(getattr(self_nr, "_global_ssampling_rate", getattr(self_nr, "_global_sampling_rate", 0)))
+        if not np.isfinite(clock) or clock <= 0:
+            raise ValueError("Missing PLX timestamp frequency")
+        return ticks.pop() / clock
+
+    neo_reader._get_signal_t_start = types.MethodType(_stream_start, neo_reader)
 
     def _safe_get_analogsignal_chunk(
         self_nr: Any,
@@ -55,6 +83,9 @@ def _patch_plexon_rawio_tail_slice(neo_reader: Any) -> Any:
         start_i = 0 if i_start is None else int(i_start)
         stop_i = int(self_nr._stream_id_samples[stream_id]) if i_stop is None else int(i_stop)
 
+        stream_length = int(self_nr._stream_id_samples[stream_id])
+        if not 0 <= start_i <= stop_i <= stream_length:
+            raise ValueError(f"Invalid PLX frame range [{start_i}, {stop_i}) for {stream_length} frames")
         mask = signal_channels["stream_id"] == stream_id
         sel_chs = signal_channels[mask]
         if channel_indexes is not None:
@@ -73,42 +104,31 @@ def _patch_plexon_rawio_tail_slice(neo_reader: Any) -> Any:
             if data_blocks is None:
                 data_blocks = blocks_type5.get(chan_int)
             if data_blocks is None or len(data_blocks) == 0:
-                continue
-
-            bl0 = max(0, int(np.searchsorted(data_blocks["cumsum"], start_i, side="right")) - 1)
-            bl1 = int(np.searchsorted(data_blocks["cumsum"], stop_i, side="right"))
-            ind = 0
-            for bl in range(bl0, bl1):
-                ind0 = int(data_blocks[bl]["pos"])
-                ind1 = ind0 + int(data_blocks[bl]["size"])
-                data = self_nr._memmap[ind0:ind1].view("int16")
-                cs_bl = int(data_blocks[bl]["cumsum"])
-                if bl == bl1 - 1:
-                    r_border = int(data.size) - (stop_i - cs_bl)
-                    if r_border >= int(data.size):
-                        data = data[:0]
-                    elif r_border > 0:
-                        data = data[:-r_border]
-                if bl == bl0:
-                    l_border = start_i - cs_bl
-                    if l_border >= int(data.size):
-                        data = data[:0]
-                    elif l_border > 0:
-                        data = data[l_border:]
-                take = min(int(data.size), n_need - ind)
-                if take > 0:
-                    raw_signals[ind : ind + take, c] = data[:take]
-                    ind += take
-            if 0 < ind < n_need:
-                raw_signals[ind:, c] = raw_signals[ind - 1, c]
-            elif ind == 0 and len(data_blocks) > 0:
-                last_b = data_blocks[-1]
-                l_pos = int(last_b["pos"])
-                l_sz = int(last_b["size"])
-                if l_sz >= 2:
-                    last_arr = self_nr._memmap[l_pos : l_pos + l_sz].view("int16")
-                    if last_arr.size > 0:
-                        raw_signals[:, c] = last_arr[-1]
+                raise ValueError(f"Missing PLX data for channel {chan_int}")
+            last = data_blocks[-1]
+            actual = int(last["cumsum"]) + int(last["size"]) // 2
+            if stream_length - actual not in (0, 1):
+                raise ValueError(f"PLX channel {chan_int} has {actual} frames, expected {stream_length}")
+            offsets = data_blocks["cumsum"]
+            first = max(0, int(np.searchsorted(offsets, start_i, side="right")) - 1)
+            end = int(np.searchsorted(offsets, stop_i, side="left"))
+            written = 0
+            for block in data_blocks[first:end]:
+                origin = int(block["cumsum"])
+                left = max(start_i - origin, 0)
+                right = min(stop_i - origin, int(block["size"]) // 2)
+                if right <= left:
+                    continue
+                pos = int(block["pos"])
+                data = self_nr._memmap[pos + 2 * left : pos + 2 * right].view("<i2")
+                raw_signals[written : written + len(data), c] = data
+                written += len(data)
+            if written == n_need - 1 and actual == stream_length - 1 and stop_i == stream_length:
+                # The request may contain only the final frame of the shorter contact.
+                pos = int(last["pos"]) + int(last["size"])
+                raw_signals[-1, c] = self_nr._memmap[pos - 2 : pos].view("<i2")[0]
+            elif written != n_need:
+                raise ValueError(f"Short PLX read on channel {chan_int}: {written} of {n_need} frames")
         return raw_signals
 
     neo_reader._get_analogsignal_chunk = types.MethodType(_safe_get_analogsignal_chunk, neo_reader)
@@ -117,12 +137,12 @@ def _patch_plexon_rawio_tail_slice(neo_reader: Any) -> Any:
 
 
 def _get_cached_plexon_rawio(p: Path) -> Any:
-    """Parse a Plexon `.plx` header at most once per process for a given `(path, size, mtime_ns)`."""
+    """Parse a Plexon `.plx` header at most once per process for a given `(path, size, mtime_ns, ctime_ns)`."""
     import neo.rawio
 
     resolved = p.expanduser().resolve()
     st = resolved.stat()
-    cache_key = (str(resolved), int(st.st_size), int(st.st_mtime_ns))
+    cache_key = (str(resolved), int(st.st_size), int(st.st_mtime_ns), int(st.st_ctime_ns))
     with _PLEXON_CACHE_LOCK:
         cached = _PLEXON_RAWIO_CACHE.get(cache_key)
         if cached is not None:
@@ -342,8 +362,8 @@ def inspect_plexon_streams_and_events(file_path: str | Path) -> dict[str, Any]:
             if ts_raw is None or len(ts_raw) == 0:
                 continue
             ts_sec = nr.rescale_event_timestamp(ts_raw, dtype="float64")
-        except Exception:
-            continue
+        except Exception as exc:
+            raise ValueError(f"{p.name}: failed reading event channel {ev_name}") from exc
         for t_v in np.asarray(ts_sec, dtype=np.float64).tolist():
             if np.isfinite(t_v) and t_v >= 0.0:
                 ev_list.append({"event_name": ev_name or f"EVT_{ev_cid}", "event_time_s": float(t_v)})
@@ -833,11 +853,8 @@ def _validate_recording_timeline(rec: Any, path: Path, fmt: str) -> None:
                 cum_tol_s = max(2.0 / ch_sf, 2.0e-3)
                 ts_s = np.asarray(blks["timestamp"], dtype=np.float64) / tick_hz
                 n_samp = (np.asarray(blks["size"], dtype=np.int64) // 2).astype(np.float64)
-                if abs(float(ts_s[0])) > cum_tol_s:
-                    raise ValueError(
-                        f"{path.name}: Plexon .plx channel {ch_label!r} starts at non-zero timestamp "
-                        f"t={float(ts_s[0]):.4f}s (expected 0.0s); sample-index alignment would shift events and epochs."
-                    )
+                # A non-zero first tick is an origin, not a discontinuity.
+                # _stream_start checks that contacts share this origin.
                 if ts_s.size >= 2:
                     expected_next = ts_s[:-1] + (n_samp[:-1] / ch_sf)
                     gaps = ts_s[1:] - expected_next

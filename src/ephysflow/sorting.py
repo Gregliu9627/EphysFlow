@@ -19,10 +19,13 @@ Scientific fixes over v1:
 
 from __future__ import annotations
 
+from . import sua_quality
+
 import json
 import math
 from pathlib import Path
 import shutil
+import warnings
 from typing import Any, Mapping, Sequence
 
 import numpy as np
@@ -47,11 +50,10 @@ from .intervals import (
     domain_masks_for_recording,
     mask_times_to_intervals,
     merge_intervals,
-    pad_and_clip_intervals,
     subtract_intervals,
     total_interval_duration,
 )
-from .io import get_traces_in_uV, iter_recording_chunks
+from .io import get_traces_in_uV
 from .paths import safe_slug
 from .provenance import canonical_json_sha256, input_fingerprint, write_run_manifest
 from .reference import apply_explicit_reference, audit_cross_region_reference, build_annulus_neighbors
@@ -278,12 +280,35 @@ def _compute_amplitude_cutoff(amps: np.ndarray) -> float:
     return float(min(0.5, max(0.0, tail_sum / pdf_sum)))
 
 
+def _isolation_pca_projection(centered: np.ndarray, n_pcs: int) -> np.ndarray:
+    """Project onto the leading waveform PCs without building tall left singular vectors."""
+    n_rows, n_features = centered.shape
+    if n_rows >= 4 * n_features and n_features >= 64:
+        # For high-density probes a local population can have tens of thousands
+        # of snippets. Only the leading right singular vectors are needed.
+        try:
+            values, vectors = np.linalg.eigh(centered.T @ centered)
+        except np.linalg.LinAlgError:
+            pass
+        else:
+            # Forming a Gram matrix squares the condition number. Use the direct
+            # SVD for weak or tied leading directions, including internal ties
+            # because small units can use fewer PCs than the population.
+            leading = values[::-1][: n_pcs + 1]
+            tolerance = leading[0] * 1e-7
+            if leading[n_pcs - 1] > tolerance and np.all(-np.diff(leading) > tolerance):
+                return centered @ vectors[:, ::-1][:, :n_pcs].copy()
+    _, _, vt = np.linalg.svd(centered, full_matrices=False)
+    return centered @ vt[:n_pcs].T
+
+
 def _compute_isolation_metrics_by_unit(
     unit_waveforms: Mapping[str, np.ndarray],
     background_waveforms: np.ndarray | None,
     *,
     unit_total_spikes: Mapping[str, int] | None = None,
     background_total_windows: int | None = None,
+    target_uids: Sequence[str] | None = None,
 ) -> dict[str, tuple[float, float]]:
     """Compute Schmitzer-Torbert et al. (2005) Isolation Distance and L-ratio in waveform PCA space.
 
@@ -293,7 +318,10 @@ def _compute_isolation_metrics_by_unit(
     """
     from scipy import stats
 
-    out: dict[str, tuple[float, float]] = {uid: (float("nan"), float("nan")) for uid in unit_waveforms}
+    # All neighbors contribute to the PCA basis, counts and competing population.
+    # Only the units assigned to this neighborhood need their own distance scores.
+    targets = unit_waveforms.keys() if target_uids is None else target_uids
+    out: dict[str, tuple[float, float]] = {uid: (float("nan"), float("nan")) for uid in targets}
     valid_uids = [uid for uid, w in unit_waveforms.items() if w is not None and w.ndim == 2 and w.shape[0] >= 3]
     if not valid_uids:
         return out
@@ -309,10 +337,9 @@ def _compute_isolation_metrics_by_unit(
         return out
 
     centered = pooled - np.mean(pooled, axis=0, keepdims=True)
-    # Deterministic SVD projection onto top PCs (up to 12 dims)
+    # Deterministic projection onto the top PCs (up to 12 dims).
     n_pcs = max(1, min(12, feat_dim, n_tot - 1))
-    _, _, vt = np.linalg.svd(centered, full_matrices=False)
-    proj = centered @ vt[:n_pcs].T
+    proj = _isolation_pca_projection(centered, n_pcs)
 
     # Slice projected features back per unit + background, recording exact inverse-subsampling weights
     feats_by_uid: dict[str, np.ndarray] = {}
@@ -329,6 +356,8 @@ def _compute_isolation_metrics_by_unit(
     bg_feats = proj[cursor:] if has_bg else np.empty((0, n_pcs), dtype=np.float64)
 
     for uid in valid_uids:
+        if uid not in out:
+            continue
         fu = feats_by_uid[uid]
         n_c = int(fu.shape[0])
         n_true = total_by_uid[uid]
@@ -340,7 +369,6 @@ def _compute_isolation_metrics_by_unit(
         ]
         other_units = np.vstack(other_unit_parts) if other_unit_parts else np.empty((0, n_pcs), dtype=np.float64)
         other_weights = np.concatenate(other_weight_parts) if other_weight_parts else np.empty(0, dtype=np.float64)
-        w_other_sum = float(np.sum(other_weights))
 
         if bg_feats.shape[0] > 0:
             n_bg = float(bg_feats.shape[0])
@@ -349,7 +377,7 @@ def _compute_isolation_metrics_by_unit(
                 if (background_total_windows is not None and int(background_total_windows) > int(bg_feats.shape[0]))
                 else 1.0
             )
-            # Decouple background competitor scaling from `w_other_sum` (preventing non-monotonic
+            # Decouple background competitor scaling from other units' weights (preventing non-monotonic
             # isolation_distance jumps when unrelated distant units are present) and scale L-ratio
             # background mass proportionally to `n_true` (eliminating O(1/T) duration decay).
             bg_iso_scale = min(raw_bg_ratio, 2.0 * float(n_true) / n_bg)
@@ -513,9 +541,15 @@ def _compute_unit_metrics_and_templates(
     analysis_spans: Sequence[tuple[float, float]],
     curation_cfg: Mapping[str, Any],
     censored_period_ms: float = 0.5,
+    quality: dict[str, Any] | None = None,
+    sorter_labels: Mapping[str, str] | None = None,
+    physical_geometry: bool = False,
+    snippet_reader: Any = None,
+    defer_screen: bool = False,
 ) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
     """Extract mean waveforms (with 10-90% envelope), SNR, ISI violations, presence ratio,
     amplitude cutoff, isolation distance, L-ratio & auto-tier."""
+    read_snippets = snippet_reader or _extract_snippets_batched_f32
     sf = float(wave_recording.get_sampling_frequency())
     n_frames = int(wave_recording.get_num_frames(segment_index=0))
     clean_dur_s = total_interval_duration(analysis_spans)
@@ -590,12 +624,17 @@ def _compute_unit_metrics_and_templates(
     template_rows: list[dict[str, Any]] = []
     spike_df_parts: list[pd.DataFrame] = []
 
+    evidence: dict[str, dict] = {}
+    trains: dict[str, np.ndarray] = {}
     for uid_raw, raw_times in unit_spikes_s.items():
         uid = str(uid_raw)
         unit_key = f"{recording_id}__{mask_key}__{uid}"
         t_all = np.sort(np.asarray(raw_times, dtype=float))
         keep = mask_times_to_intervals(t_all, analysis_spans)
         times = t_all[keep]
+        if quality:
+            evidence[uid] = {}
+            trains[uid] = times
         n_sp = int(times.size)
 
         # Gap-safe ISI calculation (strictly within each contiguous analysis span)
@@ -649,6 +688,12 @@ def _compute_unit_metrics_and_templates(
         if frames.size:
             all_spike_frames_parts.append(frames)
         valid_f = frames[(frames >= pre_f) & (frames < n_frames - post_f)]
+        if quality and valid_f.size:
+            # A center can be observable while its waveform crosses a gap.
+            inside = np.zeros(len(valid_f), dtype=bool)
+            for left, right in analysis_spans:
+                inside |= ((valid_f-pre_f >= left*sf-1e-6) & (valid_f+post_f < right*sf))
+            valid_f = valid_f[inside]
         if valid_f.size > 1500:
             pick = np.linspace(0, valid_f.size - 1, 1500, dtype=int)
             valid_f = valid_f[pick]
@@ -670,12 +715,12 @@ def _compute_unit_metrics_and_templates(
                     if valid_f.size > 128
                     else valid_f
                 )
-                probe_snips = _extract_snippets_batched_f32(wave_recording, probe_f, pre_f, post_f)
+                probe_snips = read_snippets(wave_recording, probe_f, pre_f, post_f)
                 mean_probe = np.mean(probe_snips, axis=0)
                 peak_ch_idx = int(np.argmax(np.ptp(mean_probe, axis=0)))
                 loc_idx = _select_local_channel_indices(wave_recording, n_ch, peak_ch_idx, max_iso_ch)
                 loc_ch_ids = [ch_list[int(i)] for i in loc_idx]
-                snips = _extract_snippets_batched_f32(
+                snips = read_snippets(
                     wave_recording, valid_f, pre_f, post_f, channel_ids=loc_ch_ids
                 )  # (n_snips, snip_len, k_loc) float32
                 local_peak_pos = int(np.searchsorted(loc_idx, peak_ch_idx))
@@ -683,7 +728,7 @@ def _compute_unit_metrics_and_templates(
                 unit_valid_frames[uid] = valid_f
                 unit_peak_ch[uid] = peak_ch_idx
             else:
-                snips = _extract_snippets_batched_f32(
+                snips = read_snippets(
                     wave_recording, valid_f, pre_f, post_f
                 )  # (n_snips, snip_len, n_ch) float32
                 mean_all = np.mean(snips, axis=0)
@@ -716,6 +761,21 @@ def _compute_unit_metrics_and_templates(
             per_spike_troughs = np.min(ch_snips[:, t_lo:t_hi] - snip_base[:, None], axis=1)
             per_spike_amps = np.abs(per_spike_troughs)
             amp_cutoff = _compute_amplitude_cutoff(per_spike_amps)
+            if quality:
+                active, fold, evidence[uid] = sua_quality.temporal_evidence(
+                    times, analysis_spans, valid_f / sf, per_spike_amps)
+                spatial_ids = loc_ch_ids if use_local_iso else ch_list
+                wave = snips_bc.mean(axis=0).T
+                part = max(1, len(snips_bc) // 3)
+                first = snips_bc[:part].mean(axis=0).ravel()
+                last = snips_bc[-part:].mean(axis=0).ravel()
+                denom = np.linalg.norm(first)*np.linalg.norm(last)
+                evidence[uid].update(
+                    active=active, fold=fold,
+                    similarity=float(first @ last / denom) if denom > 0 else np.nan,
+                    wave=wave.round(3).astype(float).round(3).tolist(),
+                    channel_ids=spatial_ids, t_ms=[float(time_ms[0]),float(time_ms[-1])],
+                )
 
             # 10x cubic-spline upsampled morphology metrics
             if 1 <= trough_idx <= snip_len - 3:
@@ -883,14 +943,14 @@ def _compute_unit_metrics_and_templates(
                     continue
                 other_f = unit_valid_frames.get(other_u)
                 if other_f is not None and other_f.size >= 3:
-                    o_snips = _extract_snippets_batched_f32(
+                    o_snips = read_snippets(
                         wave_recording, other_f, pre_f, post_f, channel_ids=loc_ch_ids
                     )
                     o_bc = o_snips - np.mean(o_snips[:, :n_base, :], axis=1, keepdims=True)
                     local_wf_map[other_u] = o_bc.reshape(o_bc.shape[0], -1)
             bg_loc: np.ndarray | None = None
             if cand_bg_arr.size >= 3:
-                bg_snips = _extract_snippets_batched_f32(
+                bg_snips = read_snippets(
                     wave_recording, cand_bg_arr, pre_f, post_f, channel_ids=loc_ch_ids
                 )
                 bg_bc = bg_snips - np.mean(bg_snips[:, :n_base, :], axis=1, keepdims=True)
@@ -900,14 +960,17 @@ def _compute_unit_metrics_and_templates(
                 bg_loc,
                 unit_total_spikes=unit_total_sp_map,
                 background_total_windows=n_total_clean_bg,
+                target_uids=target_uids,
             )
             for u in target_uids:
+                if quality and u in local_wf_map:
+                    evidence[u]["pair"] = sua_quality.local_competition(u, local_wf_map)
                 if u in local_iso:
                     iso_by_uid[u] = local_iso[u]
     else:
         bg_flat: np.ndarray | None = None
         if cand_bg_arr.size >= 3:
-            bg_snips = _extract_snippets_batched_f32(wave_recording, cand_bg_arr, pre_f, post_f)
+            bg_snips = read_snippets(wave_recording, cand_bg_arr, pre_f, post_f)
             bg_bc = bg_snips - np.mean(bg_snips[:, :n_base, :], axis=1, keepdims=True)
             bg_flat = bg_bc.reshape(bg_bc.shape[0], -1)
         iso_by_uid = _compute_isolation_metrics_by_unit(
@@ -916,6 +979,10 @@ def _compute_unit_metrics_and_templates(
             unit_total_spikes=unit_total_sp_map,
             background_total_windows=n_total_clean_bg,
         )
+
+        if quality:
+            for u in unit_wf_flat:
+                evidence[u]["pair"] = sua_quality.local_competition(u, unit_wf_flat)
 
     # Pass 2: Evaluate automatic two-tier screening enforcing ALL configured strict_sua thresholds
     metric_rows: list[dict[str, Any]] = []
@@ -991,6 +1058,10 @@ def _compute_unit_metrics_and_templates(
         )
 
     metrics_df = pd.DataFrame(metric_rows)
+    if quality and not metrics_df.empty:
+        metrics_df = sua_quality.enrich(metrics_df, evidence, trains, analysis_spans, quality,
+                                        curation_cfg, censored_period_ms, sorter_labels or {}, physical_geometry,
+                                        defer_screen=defer_screen)
     templates_df = pd.DataFrame(template_rows)
     spikes_df = (
         pd.concat(spike_df_parts, ignore_index=True)
@@ -1048,6 +1119,30 @@ def _resolve_sorting_jobs(
         jobs = {str(gid): [str(c) for c in members if str(c) in u_set] for gid, members in sort_groups_cfg.items()}
         return {gid: m for gid, m in jobs.items() if m}
     return {"grouped": [str(c) for c in usable_list]}
+
+
+def _kilosort_screening_labels(sorting: Any) -> dict[str, str]:
+    """Preserve the sorter label for review, never as a manual decision."""
+    if not hasattr(sorting, "get_property_keys") or "KSLabel" not in sorting.get_property_keys():
+        return {}
+    labels = sorting.get_property("KSLabel")
+    ids = [str(uid) for uid in sorting.get_unit_ids()]
+    if labels is None or len(ids) != len(labels) or len(set(ids)) != len(ids):
+        raise ValueError("Kilosort labels cannot be paired unambiguously with unit IDs.")
+    return {
+        uid: str(label).strip().lower()
+        for uid, label in zip(ids, labels)
+        if pd.notna(label) and str(label).strip()
+    }
+
+
+def _ensure_kilosort_channel_groups(recording: Any) -> None:
+    """Supply a missing SpikeInterface group within one already selected sorting job."""
+    # SpikeInterface 0.103 builds kcoords from set(get_channel_groups()).
+    # Flat binary/NumPy inputs can have real x/y coordinates but no group property.
+    # Keep any existing shank assignments, even when a job spans several shanks.
+    if recording.get_channel_groups() is None:
+        recording.set_property("group", np.zeros(recording.get_num_channels(), dtype=np.int64))
 
 
 def _resolve_effective_job_geometry(
@@ -1129,7 +1224,6 @@ def extract_channel_mua_products(
     for key_sp, grp_items in span_groups_mua.items():
         grp_cis = [ci for ci, _ in grp_items]
         grp_cids = [cid for _, cid in grp_items]
-        m_g = len(grp_cids)
         clean_bp_parts: list[np.ndarray] = []
         collected = 0
         for s_sp, e_sp in key_sp:
@@ -1385,6 +1479,9 @@ def compute_sorting_provenance_binding(
         else {}
     )
 
+    if resolved_fpath.lower().endswith(".plx"):
+        stream_spec["plx_reader_version"] = 2
+
     topology_and_params = {
         "electrode_type": elec,
         "sorting_mode": mode,
@@ -1409,6 +1506,9 @@ def compute_sorting_provenance_binding(
         "effective_job_geometry": effective_job_geom,
         "reference_local_geometry": ref_geom_bound,
     }
+
+    if sorter_name == "mountainsort5":
+        topology_and_params["ms5_whitening"] = "seeded_spikeinterface_v1"
 
     wbc_masks_canonical: list[tuple[str, str, float, float]] = []
     if bad_intervals is not None and not bad_intervals.empty:
@@ -1461,6 +1561,7 @@ def sort_recording(
     geometry_xy: Mapping[str, tuple[float, float]] | None = None,
     recording_row: Mapping[str, Any] | None = None,
     base_dir: str | Path | None = None,
+    pair_replay: Any = None,
 ) -> dict[str, Any]:
     """Run fail-closed masked spike sorting with continuous-axis tapered blanking & explicit referencing."""
     import spikeinterface.preprocessing as spre
@@ -1484,6 +1585,7 @@ def sort_recording(
 
     usable_list = [str(c) for c in usable_channel_ids]
     has_real_geom = bool(geometry_xy) and all(c in (geometry_xy or {}) for c in usable_list)
+    quality = sua_quality.quality_policy(elec, pipeline_cfg.get("quality") or {})
 
     hw_errors = validate_hardware_sorting_contract(
         electrode_type=elec,
@@ -1520,6 +1622,20 @@ def sort_recording(
     cur_cfg = pipeline_cfg.get("curation", {})
     seed = int(pipeline_cfg.get("project", {}).get("random_seed", 1729))
 
+    provenance_binding = compute_sorting_provenance_binding(
+        recording_id=recording_id,
+        recording_row=recording_row,
+        usable_channel_ids=usable_list,
+        bad_intervals=bad_intervals,
+        hardware_cfg=hardware_cfg,
+        pipeline_cfg=pipeline_cfg,
+        input_reference_status=input_reference_status,
+        region_by_channel=region_by_channel,
+        geometry_xy=geometry_xy,
+        base_dir=base_dir,
+    )
+    if pair_replay is not None:
+        pair_replay.check_source(provenance_binding, quality, cur_cfg)
     pad_s = float(qc_cfg.get("mask_padding_sec", 0.5))
     taper_ms = float(sort_cfg.get("silence_taper_ms", 3.0))
     boundary_ms = float(sort_cfg.get("boundary_exclusion_ms", 20.0))
@@ -1700,6 +1816,9 @@ def sort_recording(
         sorter_name != "kilosort4" and wf_lo == sp_lo and wf_hi == sp_hi and wf_ftype == sp_ftype and wf_order == sp_order
     )
 
+    wire_screen = quality["profile"] == "microwire" and sorter_name != "mock_threshold"
+    wave_sources = {}
+    wave_masks = {}
     for job_id, job_channels, prep_channels, job_ref_groups, mask_key, pop_key in job_plans:
         # Union masks across full reference preparation population so no bad contact exports artifacts via CAR/CMR
         masked_s = domain_masks_for_recording(
@@ -1863,6 +1982,8 @@ def sort_recording(
             else:
                 saved_sort = saved_pop_sort.select_channels(job_channels)
                 saved_sort.set_channel_locations(coords, channel_ids=job_channels)
+            if sorter_name == "kilosort4":
+                _ensure_kilosort_channel_groups(saved_sort)
             if sorter_name not in {"mountainsort5", "mock_threshold"}:
                 job_bin_dir = prepared_wbc_dir / f"job_{job_slug}"
                 if job_bin_dir.exists():
@@ -1879,6 +2000,8 @@ def sort_recording(
             job_wave_rec = wave_ref_rec.select_channels(job_channels)
             job_sort_rec.set_channel_locations(coords, channel_ids=job_channels)
             job_wave_rec.set_channel_locations(coords, channel_ids=job_channels)
+            if sorter_name == "kilosort4":
+                _ensure_kilosort_channel_groups(job_sort_rec)
             job_bin_dir = prepared_wbc_dir / f"job_{job_slug}"
             if job_bin_dir.exists():
                 shutil.rmtree(job_bin_dir)
@@ -1894,7 +2017,9 @@ def sort_recording(
 
         # Run sorter
         unit_spikes_s: dict[str, np.ndarray] = {}
-        if sorter_name == "mock_threshold":
+        if pair_replay is not None:
+            unit_spikes_s, replay_labels = pair_replay.trains(mask_key, analysis_spans)
+        elif sorter_name == "mock_threshold":
             unit_spikes_s = _run_threshold_detector_mock(
                 saved_wave, detect_threshold=float(sort_cfg.get("detect_threshold", 5.0))
             )
@@ -1910,7 +2035,7 @@ def sort_recording(
                     "detect_threshold": float(sort_cfg.get("detect_threshold", 5.5)),
                     "npca_per_channel": int(sort_cfg.get("npca_per_channel", 3)),
                     "filter": False,
-                    "whiten": True,
+                    "whiten": False,
                     "scheme2_training_duration_sec": min(300, max(10, int(duration_s))),
                     "n_jobs": n_jobs_cfg,
                     "progress_bar": False,
@@ -1926,14 +2051,22 @@ def sort_recording(
                         if rad_key in defaults_ms5:
                             ms_params[rad_key] = None
                 ms_params = {k: v for k, v in ms_params.items() if k in defaults_ms5}
-                sorting_obj = ss.run_sorter(
-                    "mountainsort5",
-                    saved_sort,
-                    folder=sorter_out,
-                    remove_existing_folder=True,
-                    verbose=False,
-                    **ms_params,
-                )
+                if "whiten" not in ms_params:
+                    raise RuntimeError("The MountainSort5 wrapper must support disabling internal whitening.")
+                # The wrapper otherwise draws a new default_rng(None) when it samples
+                # the covariance matrix, even after np.random.seed(). Keep saved_wave
+                # in physical units for waveform metrics and whiten the sorter input once.
+                whitened = spre.whiten(saved_sort, dtype="float32", seed=seed)
+                with warnings.catch_warnings():
+                    warnings.filterwarnings("ignore", message=r"Not whitening \(MountainSort5 expects whitened data\)")
+                    sorting_obj = ss.run_sorter(
+                        "mountainsort5",
+                        whitened,
+                        folder=sorter_out,
+                        remove_existing_folder=True,
+                        verbose=False,
+                        **ms_params,
+                    )
             elif sorter_name == "kilosort4":
                 defaults_ks4 = ss.get_default_sorter_params("kilosort4")
                 n_job_ch = len(job_channels)
@@ -1985,7 +2118,16 @@ def sort_recording(
             analysis_spans=analysis_spans,
             curation_cfg=cur_cfg,
             censored_period_ms=censored_ms,
+            quality=quality if sorter_name != "mock_threshold" else None,
+            sorter_labels=(replay_labels if pair_replay is not None else
+                           _kilosort_screening_labels(sorting_obj) if sorter_name == "kilosort4" else {}),
+            physical_geometry=bool(is_physical),
+            defer_screen=True,  # Compare units across all jobs once, after concatenation.
         )
+        if wire_screen:
+            for channel in job_channels:
+                wave_sources[channel] = saved_wave
+                wave_masks[channel] = mask_key
         all_metrics.append(m_df)
         all_templates.append(t_df)
         all_spikes.append(sp_df)
@@ -2005,6 +2147,9 @@ def sort_recording(
                 "auto_tier", "single_unit_candidate",
             ]
         )
+        if sorter_name != "mock_threshold":
+            # Preserve the grading contract for a reviewed empty recording.
+            metrics_df["quality_grade"] = pd.Series(dtype="string")
     non_empty_templates = [d for d in all_templates if not d.empty]
     templates_df = pd.concat(non_empty_templates, ignore_index=True) if non_empty_templates else pd.DataFrame(
         columns=["recording_id", "unit_key", "unit_id", "channel_id", "sample_index", "time_ms", "mean_uV", "p10_uV", "p90_uV"]
@@ -2191,6 +2336,28 @@ def sort_recording(
     non_empty_intervals = [d for d in all_intervals if not d.empty]
     intervals_df = pd.concat(non_empty_intervals, ignore_index=True) if non_empty_intervals else pd.DataFrame()
 
+    np_screen = quality["profile"] == "neuropixels" and sorter_name != "mock_threshold"
+    if np_screen:
+        from .neuropixels import calibrate, write_diagnostics
+        metrics_df, alerts = calibrate(metrics_df, spikes_df, intervals_df, quality, cur_cfg, censored_ms)
+    else:
+        for stem in ("unit_overlaps", "quality_sensitivity"):
+            for ext in ("parquet", "csv"):
+                (sorting_dir / f"{stem}.{ext}").unlink(missing_ok=True)
+    from . import microwire
+    if wire_screen:
+        metrics_df, wire_pairs, spectrum, scan_info = microwire.calibrate(
+            metrics_df, spikes_df, intervals_df, quality, cur_cfg, raw=sub_rec, waves=wave_sources,
+            masks=wave_masks, band=(wf_lo, wf_hi), native=spike_ref == "none",
+        )
+    else:
+        for stem in (microwire.PAIR_STEM, microwire.SPECTRUM_STEM):
+            for ext in ("parquet", "csv"):
+                (sorting_dir / f"{stem}.{ext}").unlink(missing_ok=True)
+    from .pair_review import write_state, _pins
+    if pair_replay is not None:
+        pair_replay.check_result(metrics_df, spikes_df)
+    pair_summary = write_state(sorting_dir, recording_id, metrics_df, spikes_df, intervals_df, pair_replay)
     write_table_pair(sorting_dir, "quality_metrics_automatic", metrics_df)
     write_table_pair(sorting_dir, "waveform_templates", templates_df)
     write_table_pair(sorting_dir, "sorted_spikes_raw", spikes_df)
@@ -2207,31 +2374,36 @@ def sort_recording(
         "spike_reference_scope": ref_scope if spike_ref != "none" else "as_recorded",
         "taper_ms": taper_ms,
         "boundary_exclusion_ms": boundary_ms,
+        "quality_policy": quality,
+        "grade_counts": metrics_df["quality_grade"].value_counts().to_dict() if "quality_grade" in metrics_df else {},
         "n_units_total": int(len(metrics_df)),
         "n_auto_candidates": int(metrics_df["single_unit_candidate"].sum()) if not metrics_df.empty else 0,
         "n_mua_channels": int(n_mua_channels),
         "curation_policy_sha256": canonical_json_sha256(dict(cur_cfg)),
         "status": "DONE",
     }
-    provenance_binding = compute_sorting_provenance_binding(
-        recording_id=recording_id,
-        recording_row=recording_row,
-        usable_channel_ids=usable_list,
-        bad_intervals=bad_intervals,
-        hardware_cfg=hardware_cfg,
-        pipeline_cfg=pipeline_cfg,
-        input_reference_status=input_reference_status,
-        region_by_channel=region_by_channel,
-        geometry_xy=geometry_xy,
-        base_dir=base_dir,
-    )
+    if sorter_name != "mock_threshold":
+        from .split_screen import POLICY as split_policy
+        summary["split_screen_policy"] = split_policy
+    if pair_summary:
+        summary.update(pair_summary, pair_output_sha256=_pins(sorting_dir))
+    if pair_replay is not None:
+        summary["operation"] = "reextract_reviewed_spike_trains"
+        summary["parent_manifest_sha256"] = pair_replay.parent.source["manifest"]
+    if wire_screen:
+        summary.update(microwire.write_diagnostics(sorting_dir, wire_pairs, spectrum, scan_info))
+    if np_screen:
+        summary.update(write_diagnostics(sorting_dir, metrics_df, alerts))
+    if sorter_name == "mountainsort5":
+        summary["whitening_seed"] = seed
+        summary["whitening_method"] = "seeded_spikeinterface_v1"
     manifest_inputs: list[str | Path] = []
     if provenance_binding["wbc_source_path"] and Path(provenance_binding["wbc_source_path"]).exists():
         manifest_inputs.append(Path(provenance_binding["wbc_source_path"]))
     (sorting_dir / "sorting_summary.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
     write_run_manifest(
         sorting_dir / "run_manifest.json",
-        command="sort",
+        command="sort" if pair_replay is None else "sort:reviewed-pairs",
         inputs=manifest_inputs,
         config={"hardware": dict(hardware_cfg), "sorting": dict(sort_cfg), "filtering": dict(filt_cfg)},
         extra={**summary, "sorting_provenance_binding": provenance_binding},

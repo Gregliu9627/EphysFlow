@@ -1,4 +1,4 @@
-# Default configuration for EphysFlow v2.0.3 (in-vivo electrophysiology)
+# Default configuration for EphysFlow v2.0.4 (in-vivo electrophysiology)
 project:
   random_seed: 1729
   minimum_n_for_test: 6
@@ -101,6 +101,7 @@ lfp:
   rereference_mode: "none"  # "none" | "car" | "cmr" | "bipolar_adjacent" | "local_laplacian_1d"
   persist_decimated_trace: true
   psd_method: "welch"  # "welch" | "multitaper"
+  # notch_sensitivity: true  # Matched on/off band powers for moderate/high mains noise.
   notch_mode: "off"  # "off" | "on" | "auto"
   mains_freq_hz: null  # optional explicit mains frequency (e.g. 50.0 or 60.0); auto-detected when null
   notch_q: 30.0
@@ -134,3 +135,13 @@ lfp:
     beta_12_30: [12.0, 30.0]
     low_gamma_30_45: [30.0, 45.0]
     high_gamma_55_90: [55.0, 90.0]
+
+# Hardware-aware review policy. This applies to new sort runs, independently of legacy tier names.
+quality:
+  profile: hardware  # hardware | neuropixels (requires declared silicon_probe)
+  neuropixels_adc_mode: audit  # audit | guarded (explicit Neuropixels only)
+  contamination_limit: 0.10
+  confidence: 0.90
+  min_local_separation: 0.90
+  min_active_fraction: 0.80
+  max_amplitude_fold: 2.0

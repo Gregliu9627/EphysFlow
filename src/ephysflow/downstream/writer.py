@@ -31,11 +31,18 @@ class CustomAnalysisWriter:
         extra: Mapping[str, Any] | None = None,
         script_path: str | Path | None = None,
         legacy_owned_files: Sequence[str] = (),
+        auxiliary_inputs: Mapping[str, Mapping[str, Any]] | None = None,
     ) -> None:
         if not str(command).strip():
             raise ValueError("command must be a non-empty string (e.g. 'custom:my_analysis')")
         self.bundle = bundle
         self.output_dir = Path(output_dir).expanduser().resolve()
+        self._pinned = dict(bundle.pinned_input_fingerprints)
+        for key, pin in (auxiliary_inputs or {}).items():
+            path = Path(key).expanduser().resolve()
+            if str(path) in self._pinned or path.is_relative_to(self.output_dir):
+                raise ValueError("Auxiliary inputs must be separate from the lock and output directory.")
+            self._pinned[str(path)] = dict(pin)
         self.command = str(command).strip()
         self.config: dict[str, Any] = dict(config or {})
         self.extra: dict[str, Any] = dict(extra or {})
@@ -195,10 +202,10 @@ class CustomAnalysisWriter:
                 write_run_manifest(
                     stage / "run_manifest.json",
                     command=self.command,
-                    inputs=[self.bundle.lock_path],
+                    inputs=list(self._pinned),
                     config=self.config,
                     extra=manifest_extra,
-                    pinned_input_fingerprints=self.bundle.pinned_input_fingerprints,
+                    pinned_input_fingerprints=self._pinned,
                 )
             except BaseException:
                 self._tx.__exit__(*_sys.exc_info())

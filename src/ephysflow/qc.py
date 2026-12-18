@@ -40,6 +40,7 @@ from .intervals import (
     subtract_intervals,
     total_interval_duration,
 )
+from . import neuropixels_qc
 from .io import get_traces_in_uV, iter_recording_chunks
 
 
@@ -93,6 +94,7 @@ def compute_channel_qc(
     recording_id: str,
     stream_domain: str = "WBC",
     qc_cfg: dict[str, Any] | None = None,
+    contact_geometry: dict | None = None,
     n_sample_windows: int = 8,
     sample_window_sec: float = 2.0,
 ) -> tuple[pd.DataFrame, dict[str, Any]]:
@@ -122,12 +124,15 @@ def compute_channel_qc(
     hp_sd = np.full(n_ch, np.nan, dtype=float)
 
     # Process in 64-channel batches so 384-ch x 30 kHz recordings stay <300 MiB RAM with bit-identical stats
-    ch_batch = 64
+    np_mode = cfg.get("neuropixels_adc_mode") if dom == "WBC" else None
+    adc_rows = []
+    ch_batch = 16 if np_mode else 64
     for c0 in range(0, n_ch, ch_batch):
         c1 = min(n_ch, c0 + ch_batch)
         batch_ids = ch_ids[c0:c1]
         b_len = len(batch_ids)
         chunks: list[np.ndarray] = []
+        raw_windows = []
         centered_chunks: list[np.ndarray] = []
         hp_chunks: list[np.ndarray] = []
         for st in starts:
@@ -144,12 +149,21 @@ def compute_channel_qc(
             if tr.ndim == 1:
                 tr = tr[:, None]
             chunks.append(tr)
+            if np_mode:
+                raw = np.asarray(recording.get_traces(
+                    segment_index=0, start_frame=st, end_frame=st+win_frames,
+                    channel_ids=recording.get_channel_ids()[c0:c1],
+                ))
+                raw_windows.append(raw.reshape(tr.shape))
             tr_fin = np.where(np.isfinite(tr), tr, np.nan)
             w_med = np.nanmedian(tr_fin, axis=0, keepdims=True)
             w_med = np.where(np.isfinite(w_med), w_med, 0.0)
             centered_chunks.append(tr_fin - w_med)
             if dom == "WBC" and sf > 2.2 * spike_low_hz and tr.shape[0] >= 64:
                 hp_chunks.append(_highpass_chunk(tr, sf, cutoff_hz=spike_low_hz).astype(np.float64))
+        if np_mode:
+            adc_rows.extend(neuropixels_qc.sample_contacts(raw_windows, chunks, sf))
+            del raw_windows
         sample_2d = np.vstack(chunks) if chunks else np.empty((0, b_len), dtype=np.float64)
         del chunks
 
@@ -157,6 +171,8 @@ def compute_channel_qc(
         finite_fraction[c0:c1] = np.mean(finite, axis=0) if sample_2d.shape[0] else np.zeros(b_len)
         if sample_2d.shape[0] >= 2:
             finite_pairs = finite[1:, :] & finite[:-1, :]
+            if np_mode:
+                finite_pairs[win_frames-1::win_frames, :] = False
             pair_counts = np.sum(finite_pairs, axis=0)
             rep_counts = np.sum((sample_2d[1:, :] == sample_2d[:-1, :]) & finite_pairs, axis=0)
             stuck_frac[c0:c1] = np.divide(rep_counts, pair_counts, out=np.ones(b_len, dtype=float), where=pair_counts > 0)
@@ -243,6 +259,8 @@ def compute_channel_qc(
     else:
         ref_low_hpsd = median_hpsd
 
+    if np_mode:
+        neuropixels_qc.annotate(adc_rows, ch_ids, contact_geometry or {}, np_mode, sf)
     wbc_stuck_p25 = float("nan")
     if dom == "WBC" and n_ch >= 4:
         fin_st = stuck_frac[np.isfinite(stuck_frac) & (finite_fraction >= 0.999)]
@@ -276,7 +294,9 @@ def compute_channel_qc(
             and wbc_stuck_p25 < 0.01
             and st_val >= max(wbc_rel_stuck_min, wbc_rel_stuck_mult * wbc_stuck_p25)
         )
-        if st_val >= max_stuck or is_rel_stuck_outlier:
+        adc = adc_rows[i] if np_mode else {}
+        exception = np_mode and neuropixels_qc.decide(adc, st_val, wbc_stuck_p25, is_rel_stuck_outlier, max_stuck)
+        if (st_val >= max_stuck and not exception) or is_rel_stuck_outlier:
             reasons.append("excess_stuck_samples")
         if fin_val < 0.999:
             reasons.append("nonfinite_samples")
@@ -307,6 +327,8 @@ def compute_channel_qc(
             elif high_any:
                 reasons.append("high_rms_outlier")
 
+        if np_mode and any(r != "excess_stuck_samples" for r in reasons):
+            adc.update(adc_exception_candidate=False, adc_exception_applied=False)
         if any(r in {"flat_or_zero_mad", "dead_below_absolute_rms"} for r in reasons):
             label = "dead"
         elif "sub_microvolt_scale_suspect" in reasons:
@@ -332,6 +354,7 @@ def compute_channel_qc(
                 "rms_ratio_to_median": ratio,
                 "finite_fraction": fin_val,
                 "stuck_sample_fraction": st_val,
+                **adc,
                 "qc_label": label,
                 "is_usable": bool(label == "usable"),
                 "qc_reason": ";".join(reasons) if reasons else "pass",
@@ -350,6 +373,11 @@ def compute_channel_qc(
         "qc_profile": profile,
         "unit_scale_suspect": scale_suspect,
     }
+    if np_mode:
+        summary.update(neuropixels_adc_mode=np_mode,
+                       n_adc_candidates=sum(int(d["adc_exception_candidate"]) for d in adc_rows),
+                       n_adc_exceptions=sum(int(d["adc_exception_applied"]) for d in adc_rows),
+                       n_channel_warnings=sum(bool(d["channel_warning"]) for d in adc_rows))
     if scale_warning_msg:
         summary["unit_scale_warning"] = scale_warning_msg
     return qc_df, summary
@@ -515,6 +543,7 @@ def scan_artifacts_closed_loop(
 
     # Track cross-chunk flat-top rail saturation state per channel: (value, run_len_samples, start_s)
     rail_tail_state: list[tuple[float, int, float] | None] = [None] * n_usable
+    longest_run = np.zeros(n_usable, dtype=int)
 
     def _sweep_shared_intervals(
         intervals_by_ch: dict[str, list[tuple[float, float]]],
@@ -569,11 +598,14 @@ def scan_artifacts_closed_loop(
                 sd_ref_ci = max(float(bb_sd_vec[ci]), 1e-6)
                 med_ci = float(chunk_bb_med[ci])
                 is_q_ci = bool(quantized_ch_vec[ci])
-                if n_c_len >= 8 and same[:, ci].any():
+                if n_c_len >= 2 and same[:, ci].any():
                     d = np.diff(same[:, ci].astype(np.int8), prepend=0, append=0)
                     rs = np.flatnonzero(d == 1)
                     re_ = np.flatnonzero(d == -1)
-                    for r0, r1 in zip(rs, re_):
+                    lengths = re_ - rs + 1
+                    longest_run[ci] = max(longest_run[ci], int(lengths.max()))
+                    # Iterate only over possible rails, not millions of ordinary ADC repeats.
+                    for r0, r1 in zip(rs[lengths >= 8], re_[lengths >= 8]):
                         run_len = int(r1 - r0) + 1
                         if run_len >= 8:
                             val_r = float(chunk[r0, ci])
@@ -590,6 +622,7 @@ def scan_artifacts_closed_loop(
                     mismatch_idx = np.flatnonzero(~eq_mask)
                     head_len = int(mismatch_idx[0]) if mismatch_idx.size else n_c_len
                     total_flat = prev_st[1] + head_len
+                    longest_run[ci] = max(longest_run[ci], total_flat)
                     if total_flat >= 8 and (
                         (not is_q_ci)
                         or total_flat >= min_frozen_rail_samples
@@ -760,7 +793,17 @@ def scan_artifacts_closed_loop(
         return {c: u_frames[c] / denom_df for c in ch_pool}
 
     unique_drift_frac_map: dict[str, float] = {}
-    active_ids = list(usable_ids)
+    if dom == "WBC" and "adc_exception_applied" in qc_eff:
+        hold = dict(zip(usable_ids, np.maximum(1, longest_run) * 1000.0 / sf))
+        qc_eff["full_scan_max_hold_ms"] = qc_eff.channel_id.astype(str).map(hold)
+        frozen = qc_eff.full_scan_max_hold_ms.ge(.5)
+        warnings = qc_eff.channel_warning.fillna("").astype(str)
+        qc_eff.loc[frozen, "channel_warning"] = (warnings[frozen] + ";full_scan_hold").str.strip(";")
+        revoke = frozen & qc_eff.adc_exception_applied
+        demoted_ids.extend(qc_eff.loc[revoke, "channel_id"].astype(str))
+    active_ids = [cid for cid in usable_ids if cid not in demoted_ids]
+    if not active_ids:
+        raise ValueError("No usable contacts after full-scan digital hold checks")
     while len(active_ids) > 1:
         exempt_cur = _compute_exempt_majority(active_ids)
         u_drift_cur = _unique_drift_fracs(active_ids)

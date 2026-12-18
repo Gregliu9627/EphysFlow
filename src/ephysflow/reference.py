@@ -135,8 +135,10 @@ def _leave_one_out_group_median(arr_g: np.ndarray) -> np.ndarray:
         rem = m - 1
         if rem % 2 == 1:
             k = rem // 2
-            part = np.partition(sub, (k, k + 1), axis=1)
-            v_lo = part[:, k : k + 1]
+            # A single order statistic uses NumPy's fast scalar-k partition.
+            # Its lower partition contains exactly the k+1 smallest elements, ties included.
+            part = np.partition(sub, k + 1, axis=1)
+            v_lo = part[:, : k + 1].max(axis=1, keepdims=True)
             v_hi = part[:, k + 1 : k + 2]
             return np.where(sub <= v_lo, v_hi, v_lo).astype(np.float32, copy=False)
         k1 = rem // 2 - 1

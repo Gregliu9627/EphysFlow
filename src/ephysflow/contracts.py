@@ -55,6 +55,7 @@ _CSV_STRING_DTYPES: dict[str, Any] = {
         "epoch_id",
         "phase",
         "unit_key",
+        "competing_unit",
         "mask_key",
         "file_path",
         "wbc_file_path",

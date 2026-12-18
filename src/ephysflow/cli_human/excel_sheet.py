@@ -13,7 +13,10 @@ into one clean multi-sheet Excel workbook + `project.yaml`:
 
 from __future__ import annotations
 
-from concurrent.futures import ProcessPoolExecutor
+from concurrent.futures import ProcessPoolExecutor, as_completed
+import hashlib
+import sys
+import tempfile
 import datetime as _dt
 import json
 import multiprocessing
@@ -29,6 +32,7 @@ import numpy as np
 import pandas as pd
 import yaml
 
+from ..plx_inventory import scan_plx
 from ..config import bundled_config_path
 from ..contracts import validate_analysis_contracts, validate_hardware_sorting_contract
 from ..io import detect_file_format, inspect_plexon_streams_and_events, inspect_recording
@@ -491,9 +495,16 @@ def _inspect_init_recording_task(task: dict[str, Any]) -> dict[str, Any]:
     wbc_stream_id_val = ""
     lfp_stream_id_val = ""
     ev_rows: list[dict[str, Any]] = []
+    errors: list[str] = []
+    is_plx = fmt == "plexon" and fpath.suffix.lower() == ".plx"
     if fmt == "plexon" and fpath.suffix.lower() in {".plx", ".pl2"}:
         try:
-            plx_meta = inspect_plexon_streams_and_events(fpath)
+            plx_meta = scan_plx(fpath, extract_events=extract_events) if is_plx else inspect_plexon_streams_and_events(fpath)
+            if is_plx:
+                sf = plx_meta["sampling_rate_hz"]
+                n_ch = plx_meta["n_channels"]
+                dur_s = plx_meta["n_frames"] / sf
+                cache_gib = round(n_ch * plx_meta["n_frames"] * 4 / 1024**3, 4)
             wbc_stream_id_val = str(plx_meta.get("wbc_stream_id") or "")
             lfp_stream_id_val = str(plx_meta.get("lfp_stream_id") or "")
             if extract_events:
@@ -503,28 +514,25 @@ def _inspect_init_recording_task(task: dict[str, Any]) -> dict[str, Any]:
                             "recording_id": rid,
                             "event_id": f"{rid}_ev{ev_i:03d}",
                             "event_name": str(ev_item["event_name"]),
-                            "event_time_s": round(float(ev_item["event_time_s"]), 6),
+                            "event_time_s": float(ev_item["event_time_s"]),
                         }
                     )
-        except Exception:
-            pass
+        except Exception as exc:
+            errors.append(f"PLX inventory ({type(exc).__name__}): {exc}")
     inspect_meta_row: dict[str, Any] = {}
     if sampling_rate_hz:
         inspect_meta_row["sampling_rate_hz"] = sampling_rate_hz
     if wbc_stream_id_val:
         inspect_meta_row["wbc_stream_id"] = wbc_stream_id_val
-    try:
-        info = inspect_recording(
-            fpath,
-            recording_id=rid,
-            metadata_row=inspect_meta_row or None,
-        )
-        dur_s = round(info.duration_s, 6)
-        sf = info.sampling_rate_hz
-        n_ch = info.n_channels
-        cache_gib = info.estimated_cache_gib
-    except Exception:
-        pass
+    if not is_plx:
+        try:
+            info = inspect_recording(fpath, recording_id=rid, metadata_row=inspect_meta_row or None)
+            dur_s = info.duration_s
+            sf = info.sampling_rate_hz
+            n_ch = info.n_channels
+            cache_gib = info.estimated_cache_gib
+        except Exception as exc:
+            errors.append(f"recording inspection ({type(exc).__name__}): {exc}")
 
     # Leave group & animal_id explicitly UNCONFIRMED/blank so precheck refuses
     # until the researcher enters the real biological mapping (never guesses!).
@@ -542,6 +550,10 @@ def _inspect_init_recording_task(task: dict[str, Any]) -> dict[str, Any]:
         "wbc_stream_id": wbc_stream_id_val,
         "lfp_stream_id": lfp_stream_id_val,
         "estimated_cache_gib": cache_gib,
+        "event_timebase": "plx" if is_plx else "recording",
+        "epoch_timebase": "recording",
+        "inspection_error": " | ".join(errors),
+        "group_index": "",
     }
     if paired_lf_str:
         rec_row_entry["lfp_file_path"] = str(paired_lf_str)
@@ -752,22 +764,73 @@ def init_ephys_project(
     else:
         eff_jobs = min(len(tasks), max(1, min(16, os.cpu_count() or 1))) if (n_heavy >= 2 and len(tasks) >= 2) else 1
 
-    if eff_jobs > 1:
+    # Keep only successful per-file inspections. A cancelled init can resume even
+    # before a workbook exists. The finished workbook is never overwritten implicitly.
+    checkpoints = proj / ".init-progress"
+    checkpoints.mkdir(exist_ok=True)
+    task_results = []
+    pending = []
+    paths = {}
+    for task in tasks:
+        source = Path(task["fpath_str"])
+        if source.suffix.lower() == ".plx" and source.is_file():
+            st = source.stat()
+            key = json.dumps([1, task, st.st_size, st.st_mtime_ns, st.st_ctime_ns], sort_keys=True)
+            target = checkpoints / (hashlib.sha256(key.encode()).hexdigest() + ".json")
+            paths[task["idx"]] = target
+            if target.is_file():
+                try:
+                    entry = json.loads(target.read_text(encoding="utf-8"))
+                    if entry["rec_row_entry"]["file_path"] == str(source) and entry["idx"] == task["idx"]:
+                        task_results.append(entry)
+                        print(f"Resumed PLX inventory for {source.name}", file=sys.stderr, flush=True)
+                        continue
+                except (ValueError, KeyError, TypeError, OSError):
+                    pass
+        pending.append(task)
+
+    def finished(result: dict[str, Any]) -> None:
+        task_results.append(result)
+        entry = result["rec_row_entry"]
+        error = entry["inspection_error"]
+        msg = f"WARNING {error}" if error else "inspected"
+        print(f"[{len(task_results)}/{len(tasks)}] {entry['file_path']}  {msg}", file=sys.stderr, flush=True)
+        target = paths.get(result["idx"])
+        if target and not error:
+            with tempfile.NamedTemporaryFile("w", dir=checkpoints, encoding="utf-8", delete=False) as tmp:
+                json.dump(result, tmp)
+            Path(tmp.name).replace(target)
+
+    if pending:
+        print(f"Inspecting {len(pending)} file(s) with up to {eff_jobs} worker(s)", file=sys.stderr, flush=True)
+    if eff_jobs > 1 and len(pending) > 1 and not multiprocessing.current_process().daemon:
         try:
-            with ProcessPoolExecutor(
-                max_workers=eff_jobs, mp_context=multiprocessing.get_context("spawn")
-            ) as ex:
-                task_results = list(ex.map(_inspect_init_recording_task, tasks))
-        except (OSError, PermissionError, RuntimeError):
-            task_results = [_inspect_init_recording_task(t) for t in tasks]
+            with ProcessPoolExecutor(max_workers=eff_jobs, mp_context=multiprocessing.get_context("spawn")) as ex:
+                futures = [ex.submit(_inspect_init_recording_task, t) for t in pending]
+                for future in as_completed(futures):
+                    finished(future.result())
+        except (OSError, RuntimeError):
+            done = {result["idx"] for result in task_results}
+            for task in pending:
+                if task["idx"] not in done:
+                    finished(_inspect_init_recording_task(task))
     else:
-        task_results = [_inspect_init_recording_task(t) for t in tasks]
+        for task in pending:
+            finished(_inspect_init_recording_task(task))
 
     task_results.sort(key=lambda r: int(r["idx"]))
     for res_t in task_results:
         rec_rows.append(res_t["rec_row_entry"])
         ev_rows.extend(res_t["ev_rows"])
         total_cache_gib += float(res_t["cache_gib"])
+
+    unresolved = [row for row in rec_rows if row["inspection_error"]]
+    if unresolved and len(unresolved) == len(rec_rows) and all(
+        Path(row["file_path"]).suffix.lower() == ".plx" for row in unresolved
+    ):
+        raise ValueError("No readable PLX recordings. " + " | ".join(
+            f"{row['file_path']}: {row['inspection_error']}" for row in unresolved
+        ))
 
     # Hardware sheet intentionally leaves electrode_type & sorting_mode UNCONFIRMED so Gate 1 is mandatory!
     hw_df = pd.DataFrame(
@@ -840,6 +903,7 @@ def init_ephys_project(
         "derivatives_dir": "derivatives",
         "config_path": "default.yaml",
         "n_recordings_discovered": len(rec_rows),
+        "n_unresolved": len(unresolved),
         "total_estimated_cache_gib": round(total_cache_gib, 3),
     }
     proj_yaml.write_text(yaml.safe_dump(project_meta, sort_keys=False, allow_unicode=True), encoding="utf-8")
@@ -1018,10 +1082,43 @@ def compile_experiment_sheet(sheet_path: str | Path, metadata_dir: str | Path) -
                         rec_df["duration_s"] = rec_df["duration_s"].astype(object)
                     rec_df.at[idx_r, "duration_s"] = round(inferred_dur, 6)
 
+    # All downstream clocks, including spike times and artifact masks, use WB frame zero.
+    # Legacy PLX event sheets contain hardware timestamps. Epochs historically use WB time.
+    for key in ("event_timebase", "epoch_timebase"):
+        if key in rec_df:
+            rec_df[key] = rec_df[key].astype(object)
+    if "wb_first_tick_s" in rec_df:
+        rec_df["wb_first_tick_s"] = pd.to_numeric(rec_df["wb_first_tick_s"], errors="coerce").astype(float)
+    origins: dict[str, float] = {}
+    epoch_origins: dict[str, float] = {}
+    for idx, row in rec_df.iterrows():
+        rid = _cell_str(row.get("recording_id"))
+        raw = Path(_cell_str(row.get("wbc_file_path")) or _cell_str(row.get("file_path")))
+        plx = raw.suffix.lower() == ".plx"
+        event_basis = _cell_str(row.get("event_timebase")).lower() or ("plx" if plx else "recording")
+        epoch_basis = _cell_str(row.get("epoch_timebase")).lower() or "recording"
+        allowed = {"recording", "plx"} if plx else {"recording"}
+        if event_basis not in allowed or epoch_basis not in allowed:
+            raise ValueError(f"{rid}: invalid event_timebase or epoch_timebase (allowed {sorted(allowed)})")
+        if plx and _cell_str(row.get("inspection_error")):
+            raise ValueError(f"{rid}: unresolved PLX inspection. Repair the source and repeat init before precheck.")
+        if plx and raw.is_file():
+            sid = _cell_str(row.get("wbc_stream_id")) or _cell_str(row.get("stream_id"))
+            origin = scan_plx(raw, origin_stream=sid or None, extract_events=False)["origin_s"]
+            rec_df.at[idx, "wb_first_tick_s"] = origin
+            rec_df.at[idx, "event_timebase"] = "recording"
+            rec_df.at[idx, "epoch_timebase"] = "recording"
+            origins[rid] = origin if event_basis == "plx" else 0.0
+            epoch_origins[rid] = origin if epoch_basis == "plx" else 0.0
+
     if not ev_df.empty and "event_time_s" in ev_df.columns:
         ev_df["event_time_s"] = [
             parse_flexible_time_spec(v, allow_end=False) for v in ev_df["event_time_s"].tolist()
         ]
+
+        if origins:
+            shifts = ev_df["recording_id"].map(lambda rid: origins.get(_cell_str(rid), 0.0))
+            ev_df["event_time_s"] -= shifts
 
     ep_compiled = pd.DataFrame()
     if not ep_df.empty:
@@ -1031,13 +1128,15 @@ def compile_experiment_sheet(sheet_path: str | Path, metadata_dir: str | Path) -
         for row in ep_df.itertuples(index=False):
             rid = _cell_str(getattr(row, "recording_id", ""))
             dur = dur_by_rec.get(rid)
+            offset = epoch_origins.get(rid, 0.0)
+            end = dur + offset if dur is not None else None
             ep_rows.append(
                 {
                     "recording_id": rid,
                     "epoch_id": _cell_str(getattr(row, "epoch_id", "")) or f"ep_{len(ep_rows) + 1:03d}",
                     "phase": _cell_str(getattr(row, "phase", "")),
-                    "start_s": parse_flexible_time_spec(getattr(row, s_col), duration_s=dur, allow_end=False),
-                    "stop_s": parse_flexible_time_spec(getattr(row, e_col), duration_s=dur, allow_end=True),
+                    "start_s": parse_flexible_time_spec(getattr(row, s_col), duration_s=end, allow_end=False) - offset,
+                    "stop_s": parse_flexible_time_spec(getattr(row, e_col), duration_s=end, allow_end=True) - offset,
                 }
             )
         ep_compiled = pd.DataFrame(ep_rows)
@@ -1075,6 +1174,9 @@ def compile_experiment_sheet(sheet_path: str | Path, metadata_dir: str | Path) -
     if not report["valid"]:
         raise ValueError("Metadata contract errors in experiment_sheet.xlsx: " + "; ".join(issues_df["message"].tolist()))
 
+    if "group_index" in rec_val:
+        from ..downstream.inference import _cohort_order
+        _cohort_order(rec_val)
     rec_val.to_csv(mdir / "recordings.csv", index=False)
     # Remove stale optional metadata CSVs whenever their corresponding Excel sheet is cleared!
     for df_opt, fname in (

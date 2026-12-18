@@ -56,6 +56,7 @@ from ..lfp import (
     extract_causal_decimated_lfp,
     window_lzc_pac_states,
 )
+from ..precheck_integrity import PRECHECK_SCHEMA, precheck_products_valid, require_precheck_products, snapshot_precheck
 from ..provenance import (
     _dir_commit_lock,
     canonical_json_sha256,
@@ -85,6 +86,9 @@ from ..review import (
     require_current_review,
 )
 from ..sorting import compute_sorting_provenance_binding, sort_recording
+from ..sua_quality import quality_policy
+from ..neuropixels_qc import effective_qc, contact_geometry
+from ..neuropixels import diagnostics_valid
 from .excel_sheet import compile_experiment_sheet, init_ephys_project
 from .reports import generate_qc_report_html, generate_summary_and_methods
 
@@ -158,6 +162,7 @@ def _resolve_context(
         "sheet_path": sheet,
         "config_path": cfg_p,
         "hardware": hw_cfg,
+        "pair_source_project": meta.get("pair_source_project") if paths.project_yaml.is_file() else None,
     }
 
 
@@ -419,6 +424,8 @@ def register_project_commands(app: typer.Typer) -> None:
         meta = init_ephys_project(raw_arg, out, **init_kwargs)
         _update_state(Path(meta["project_dir"]), phase="initialized", n_recordings=meta["n_recordings_discovered"])
         typer.echo(f"Initialized EphysFlow project at {meta['project_dir']}")
+        if meta.get("n_unresolved"):
+            typer.echo(f"WARNING: {meta['n_unresolved']} unresolved recording(s). See Recordings.inspection_error.", err=True)
         typer.echo(f"  Recordings discovered : {meta['n_recordings_discovered']}")
         typer.echo(f"  1) Fill Hardware (electrode_type, sorting_mode, design) & Recordings in: {meta['sheet_path']}")
         typer.echo(f"  2) Run pre-sorting QC : ephys precheck {meta['project_dir']}")
@@ -436,7 +443,6 @@ def register_project_commands(app: typer.Typer) -> None:
         deriv: Path = ctx["derivatives_dir"]
         deriv.mkdir(parents=True, exist_ok=True)
         precheck_manifest_p = deriv / "qc_precheck_manifest.json"
-        prev_pre_mf = read_run_manifest(precheck_manifest_p) if precheck_manifest_p.is_file() else None
 
         cfg = load_config(ctx["config_path"])
         # Validate critical config subtrees upfront before modifying metadata or manifests on disk
@@ -445,7 +451,6 @@ def register_project_commands(app: typer.Typer) -> None:
 
         meta_dir = deriv / "metadata"
         staging_dir = Path(tempfile.mkdtemp(prefix=".metadata_staging_", dir=str(deriv)))
-        manifest_unlinked = False
         sheet_sha_at_compile: str | None = None
         try:
             if ctx["sheet_path"].is_file():
@@ -493,7 +498,9 @@ def register_project_commands(app: typer.Typer) -> None:
             # Resolve inherited QC / drift defaults without mutating cfg["qc"] (so qc_lfp_config_sha256 stays
             # consistent across precheck, upstream, and resume while effective QC/drift honor filtering.spike_low_hz).
             filt_spike_low = float((cfg.get("filtering") or {}).get("spike_low_hz", 300.0))
-            eff_qc_cfg = dict(cfg["qc"])
+            eff_qc_cfg = effective_qc(cfg)
+            if "neuropixels_adc_mode" in eff_qc_cfg:
+                quality_policy(hw_cfg["electrode_type"], cfg["quality"])
             if eff_qc_cfg.get("spike_low_hz") is None:
                 eff_qc_cfg["spike_low_hz"] = filt_spike_low
             eff_drift_cfg = dict(cfg.get("drift_audit") or {})
@@ -538,31 +545,6 @@ def register_project_commands(app: typer.Typer) -> None:
             actual_stream_rates: dict[str, dict[str, float]] = {}
             lfp_stream_coverage: dict[str, dict[str, float]] = {}
 
-            def _snapshot_precheck_derived_shas(lay_obj: RecordingLayout) -> dict[str, str]:
-                tracked_rels = (
-                    ("qc", "qc_summary.json"),
-                    ("artifacts", EFFECTIVE_CHANNEL_QC_NAME),
-                    ("artifacts", "lfp_channel_qc_effective.parquet"),
-                    ("artifacts", "bad_intervals.parquet"),
-                    ("drift_audit", "drift_audit_summary.json"),
-                    ("lfp", "lfp_band_power.parquet"),
-                    ("lfp", "lfp_aperiodic.parquet"),
-                    ("lfp", "lfp_coupling.parquet"),
-                    ("lfp", "event_pre_onset_phases.parquet"),
-                    ("lfp", "lfp_epoch_band_power.parquet"),
-                    ("lfp", "lfp_state_windows.parquet"),
-                )
-                out_map: dict[str, str] = {}
-                for attr_nm, fname_d in tracked_rels:
-                    fp_d = getattr(lay_obj, attr_nm) / fname_d
-                    if fp_d.is_file():
-                        out_map[f"{attr_nm}/{fname_d}"] = full_sha256(fp_d)
-                npz_d = lay_obj.lfp / "lfp_trace_1khz.npz"
-                if npz_d.is_file():
-                    st_npz = npz_d.stat()
-                    out_map["lfp/lfp_trace_1khz.npz:stat"] = f"{int(st_npz.st_size)}:{int(st_npz.st_mtime_ns)}"
-                return out_map
-
             def _probe_rec_precheck_cache(rid_r: str) -> tuple[bool, dict[str, float] | None, dict[str, float] | None]:
                 exp_state = expected_rec_states.get(rid_r)
                 if exp_state is None:
@@ -586,10 +568,7 @@ def register_project_commands(app: typer.Typer) -> None:
                     str(rec_extra.get("lfp_band_algorithm_version", LFP_BAND_ALGORITHM_VERSION)) == str(LFP_BAND_ALGORITHM_VERSION)
                     and str(rec_extra.get("lfp_band_integration_algorithm", LFP_BAND_INTEGRATION_ALGORITHM)) == str(LFP_BAND_INTEGRATION_ALGORITHM)
                 )
-                derived_shas_ok = (
-                    "derived_outputs_sha256" not in rec_extra
-                    or _snapshot_precheck_derived_shas(lay_r) == rec_extra["derived_outputs_sha256"]
-                )
+                derived_shas_ok = precheck_products_valid(lay_r, rec_extra)
                 phases_ok = (
                     "has_event_pre_onset_phases" not in rec_extra
                     or (lay_r.lfp / "event_pre_onset_phases.parquet").is_file() == bool(rec_extra["has_event_pre_onset_phases"])
@@ -633,6 +612,7 @@ def register_project_commands(app: typer.Typer) -> None:
                 rec_src_paths_map[rid_r] = r_paths
                 expected_rec_states[rid_r] = {
                     "recording_id": rid_r,
+                    "precheck_schema": PRECHECK_SCHEMA,
                     "qc_lfp_config_sha256": cur_ql_sha,
                     "effective_qc_drift_config_sha256": eff_qd_sha,
                     "lfp_rereference_mode": reref_mode_cfg,
@@ -668,7 +648,6 @@ def register_project_commands(app: typer.Typer) -> None:
                 with _dir_commit_lock(deriv):
                     if precheck_manifest_p.exists():
                         precheck_manifest_p.unlink()
-                        manifest_unlinked = True
 
             for row in target_rec_rows:
                 rid = str(row["recording_id"]).strip()
@@ -678,7 +657,17 @@ def register_project_commands(app: typer.Typer) -> None:
                     continue
                 wbc_rec = _open_row_stream(row, "WBC", base_dir=ctx["project_dir"])
                 actual_stream_rates[rid] = {"wbc_sampling_rate_hz": float(wbc_rec.get_sampling_frequency())}
-                qc_init, qc_sum = compute_channel_qc(wbc_rec, recording_id=rid, stream_domain="WBC", qc_cfg=eff_qc_cfg)
+                first_tick = _clean_opt_str(row.get("wb_first_tick_s"))
+                if first_tick is not None and not np.isclose(
+                    float(first_tick), get_recording_start_time_s(wbc_rec), rtol=0.0, atol=1e-10
+                ):
+                    raise ValueError(f"{rid}: PLX workbook clock disagrees with WB stream. Verify wbc_stream_id.")
+                options = {}
+                if "neuropixels_adc_mode" in eff_qc_cfg:
+                    options["contact_geometry"] = contact_geometry(gdf_pre, rid)
+                qc_init, qc_sum = compute_channel_qc(
+                    wbc_rec, recording_id=rid, stream_domain="WBC", qc_cfg=eff_qc_cfg, **options
+                )
 
                 # Fail closed if any declared event lies outside [0, measured duration_s]
                 wbc_sf = float(wbc_rec.get_sampling_frequency())
@@ -757,13 +746,15 @@ def register_project_commands(app: typer.Typer) -> None:
                         lfp_rec, lfp_usable_ids, recording_id=rid, candidate_freqs_hz=eff_qc_cfg.get("line_noise_freqs_hz", (50.0, 60.0))
                     )
                     lfp_bad_for_spectra = lfp_bad_df
-                    if abs(lfp_offset_s) > 1e-6 and not lfp_bad_df.empty:
+                    if lfp_offset_s != 0.0 and not lfp_bad_df.empty:
                         lfp_bad_phys = lfp_bad_df.copy()
                         lfp_bad_phys["start_s"] = pd.to_numeric(lfp_bad_phys["start_s"], errors="coerce") + lfp_offset_s
                         lfp_bad_phys["stop_s"] = pd.to_numeric(lfp_bad_phys["stop_s"], errors="coerce") + lfp_offset_s
                     else:
                         lfp_bad_phys = lfp_bad_df
-                    combined_bad_df = pd.concat([bad_df, lfp_bad_phys], ignore_index=True) if not lfp_bad_phys.empty else bad_df
+                    combined_bad_df = bad_df
+                    if not lfp_bad_phys.empty:
+                        combined_bad_df = lfp_bad_phys if bad_df.empty else pd.concat([bad_df, lfp_bad_phys], ignore_index=True)
                     write_table_pair(lay.qc, "lfp_channel_qc", lfp_qc_init)
                     write_table_pair(lay.artifacts, "lfp_channel_qc_effective", lfp_qc_eff)
                     (lay.qc / "lfp_line_noise_summary.json").write_text(
@@ -860,13 +851,27 @@ def register_project_commands(app: typer.Typer) -> None:
                         active_notches = []
                 else:
                     active_notches = []
-                if active_notches:
-                    lfp_arr, _ = apply_per_channel_notch(
+                # Keep the declared primary path. A high mains peak gets a separate,
+                # mask-matched sensitivity comparison, never an automatic change of endpoint.
+                mains = float(explicit_mains_hz or lfp_ln_sum.get("dominant_mains_hz") or 0.0)
+                compare_notch = (
+                    str(lfp_ln_sum.get("severity")) in {"moderate", "high"}
+                    and 0 < mains < 0.48 * lfp_sf and bool(lfp_usable_ids)
+                    and bool(cfg["lfp"].get("notch_sensitivity", True))
+                )
+                alternate = None
+                if active_notches or compare_notch:
+                    filtered, _ = apply_per_channel_notch(
                         lfp_arr, lfp_sf, lfp_usable_ids, spans_by_ch,
-                        notch_freqs_hz=active_notches,
+                        notch_freqs_hz=active_notches or [mains],
                         notch_q=float(cfg["lfp"].get("notch_q", 30.0)),
                         min_settle_factor=float(cfg["lfp"].get("notch_min_settle_factor", 3.0)),
                     )
+                    if compare_notch:
+                        alternate = lfp_arr if active_notches else filtered
+                    if active_notches:
+                        lfp_arr = filtered
+                    del filtered
 
                 lfp_src_domain_rec = "LFP" if has_separate_lfp else "WBC"
                 lfp_in_ref = (_clean_opt_str(row.get("lfp_input_reference")) or "unknown").lower()
@@ -876,9 +881,7 @@ def register_project_commands(app: typer.Typer) -> None:
                     allow_rereference_nonnative_input=bool(hw_cfg.get("allow_rereference_nonnative_input", False)),
                     context=f"recording {rid!r} LFP",
                 )
-                lfp_arr_ref, lfp_ref_ids, reref_meta = apply_lfp_rereference(
-                    lfp_arr,
-                    lfp_usable_ids,
+                reference_options = dict(
                     mode=reref_mode_cfg,
                     geometry_df=gdf_pre,
                     lfp_input_reference=lfp_in_ref,
@@ -886,6 +889,9 @@ def register_project_commands(app: typer.Typer) -> None:
                     regions_df=reg_df_pre,
                     lfp_source_domain=lfp_src_domain_rec,
                     allow_cross_region_reference=allow_cross_reg_lfp,
+                )
+                lfp_arr_ref, lfp_ref_ids, reref_meta = apply_lfp_rereference(
+                    lfp_arr, lfp_usable_ids, **reference_options
                 )
                 if lfp_arr_ref is not lfp_arr:
                     del lfp_arr
@@ -967,6 +973,35 @@ def register_project_commands(app: typer.Typer) -> None:
                     max_coupling_channels=int(cfg["lfp"].get("max_coupling_channels", 128)),
                     stream_start_time_s=lfp_offset_s,
                 )
+
+                sensitivity = pd.DataFrame()
+                if alternate is not None and not bp_df.empty:
+                    alt_ref, alt_ids, _ = apply_lfp_rereference(alternate, lfp_usable_ids, **reference_options)
+                    if list(alt_ids) != list(lfp_ref_ids):
+                        raise RuntimeError("LFP channel mapping changed in notch sensitivity analysis")
+                    alt_bp = compute_epoch_lfp_band_power(
+                        alt_ref, lfp_sf, alt_ids, recording_id=rid,
+                        epochs_df=pd.DataFrame([dict(recording_id=rid, epoch_id="all", phase="all",
+                                                    start_s=0.0, stop_s=lfp_dur_s)]),
+                        clean_spans_by_channel=spans_by_ch_ref, bands=bands,
+                        nperseg_sec=float(cfg["lfp"].get("welch_nperseg_sec", 2.0)),
+                        psd_method=psd_method_lfp, dpss_cfg=dpss_cfg_lfp,
+                    )
+                    off, on = (alt_bp, bp_df) if active_notches else (bp_df, alt_bp)
+                    keys = ["recording_id", "channel_id", "band"]
+                    metrics = ["band_power", "band_power_fraction", "total_power_1_100"]
+                    sensitivity = off[keys + metrics].merge(
+                        on[keys + metrics], on=keys, suffixes=("_off", "_on"), validate="one_to_one"
+                    )
+                    sensitivity["mains_hz"] = mains
+                    sensitivity["primary_notched"] = bool(active_notches)
+                    for metric in metrics:
+                        baseline = sensitivity[f"{metric}_off"]
+                        sensitivity[f"{metric}_change_pct"] = 100.0 * (
+                            sensitivity[f"{metric}_on"] / baseline.where(baseline > 0) - 1.0
+                        )
+                    del alt_ref
+                del alternate
 
                 # Determine strictly causal notch parameters BEFORE saving lfp_trace_1khz.npz
                 if notch_mode_norm == "on":
@@ -1142,6 +1177,7 @@ def register_project_commands(app: typer.Typer) -> None:
                 )
                 for stem, tbl in (
                     ("lfp_band_power", bp_df),
+                    ("lfp_notch_sensitivity", sensitivity),
                     ("lfp_aperiodic", ap_df),
                     ("lfp_coupling", cpl_df),
                     ("event_pre_onset_phases", ph_df),
@@ -1169,7 +1205,7 @@ def register_project_commands(app: typer.Typer) -> None:
                         "has_event_pre_onset_phases": bool(not ph_df.empty),
                         "has_epoch_band_power": bool(not ep_bp_df.empty),
                         "has_separate_lfp": bool(has_separate_lfp),
-                        "derived_outputs_sha256": _snapshot_precheck_derived_shas(lay),
+                        "derived_outputs_sha256": snapshot_precheck(lay),
                         "actual_stream_rates": dict(actual_stream_rates[rid]),
                         "lfp_stream_coverage": dict(lfp_stream_coverage[rid]),
                     },
@@ -1222,6 +1258,11 @@ def register_project_commands(app: typer.Typer) -> None:
                         config={"hardware": hw_cfg, "qc": cfg["qc"], "lfp": cfg["lfp"]},
                         extra={
                             "present_metadata_files": meta_files_present,
+                            "precheck_schema": PRECHECK_SCHEMA,
+                            "precheck_manifests_sha256": {
+                                rid: full_sha256(RecordingLayout(deriv, rid).qc / "precheck_recording_manifest.json")
+                                for rid in all_rec_ids
+                            },
                             "recording_source_bindings": src_bindings,
                             "actual_stream_sampling_rates_hz": actual_stream_rates,
                             "lfp_stream_coverage_s": lfp_stream_coverage,
@@ -1250,6 +1291,28 @@ def register_project_commands(app: typer.Typer) -> None:
             if staging_dir.exists():
                 shutil.rmtree(staging_dir, ignore_errors=True)
 
+    @app.command("split-review", rich_help_panel=PROJECT_PANEL)
+    def split_review_cmd(project: Annotated[Path, typer.Argument(help="Sorted project or derivatives folder.")]) -> None:
+        """Screen complementary spike trains and render an offline pair review. Never edit a lock."""
+        from .pairs import checked_sources, display
+        ctx = _resolve_context(project)
+        if not display(ctx["derivatives_dir"], checked_sources(ctx)):
+            typer.echo("No pending split candidates. Insufficient evidence does not rule out splits.")
+
+    @app.command("apply-pairs", rich_help_panel=PROJECT_PANEL)
+    def apply_pairs_cmd(
+        project: Annotated[Path, typer.Argument(help="Source project.")],
+        pair_csv: Annotated[Path, typer.Option("--pair-csv", exists=True, dir_okay=False)],
+        out: Annotated[Path, typer.Option("--out", help="New project for re-extraction and mandatory fresh waveform review.")],
+        config: Annotated[Path | None, typer.Option("--config", "-c")] = None,
+    ) -> None:
+        """Apply explicit pair decisions to a NEW project. Recompute grades from raw signal and stop for review."""
+        from .pairs import prepare_project
+        ctx = _resolve_context(project, config_override=config, require_config=True)
+        plans = prepare_project(ctx, out, pair_csv)
+        precheck_cmd(out)
+        _upstream(out, None, None, False, False, plans)
+
     @app.command("upstream", rich_help_panel=PROJECT_PANEL)
     def upstream_cmd(
         project: Annotated[Path, typer.Argument(help="Project folder.")],
@@ -1259,6 +1322,11 @@ def register_project_commands(app: typer.Typer) -> None:
         force: Annotated[bool, typer.Option("--force", "-f", help="Force re-sorting of target recordings even when fresh cached outputs exist.")] = False,
     ) -> None:
         """Run masked spike sorting, extract waveforms, and export `unit_review.html` (STOPS for human review)."""
+        _upstream(project, config, recording_id, skip_completed, force)
+
+    def _upstream(project, config, recording_id, skip_completed, force, plans=None):
+        from .pairs import sources, display
+
         ctx = _resolve_context(project, config_override=config, require_config=True)
         deriv: Path = ctx["derivatives_dir"]
         cfg = load_config(ctx["config_path"])
@@ -1276,6 +1344,7 @@ def register_project_commands(app: typer.Typer) -> None:
                 f"Metadata or raw WBC/LFP input files changed since `ephys precheck` ({stale_pre}); run `ephys precheck` before `ephys upstream`."
             )
         pre_extra = pre_mf.get("extra") or {}
+        require_precheck_products(deriv, pre_extra)
         rec_sh_sha = pre_extra.get("experiment_sheet_sha256")
         if rec_sh_sha and ctx["sheet_path"].is_file() and full_sha256(ctx["sheet_path"]) != str(rec_sh_sha):
             raise RuntimeError(
@@ -1329,6 +1398,8 @@ def register_project_commands(app: typer.Typer) -> None:
         reg_df = read_table(meta_dir / "regions.csv") if (meta_dir / "regions.csv").is_file() else pd.DataFrame()
 
         all_up_rids = rec_df["recording_id"].astype(str).str.strip().tolist()
+        if plans is not None and set(plans) != set(all_up_rids):
+            raise ValueError("Parent recording set changed")
         selected_up_rids: set[str] | None = None
         if recording_id:
             req_u = [str(r).strip() for r in recording_id if str(r).strip()]
@@ -1414,14 +1485,23 @@ def register_project_commands(app: typer.Typer) -> None:
                 if (
                     sort_extra.get("sorting_provenance_binding") == expected_bind
                     and str(sort_extra.get("curation_policy_sha256") or "") == expected_cur_sha
+                    and sort_extra.get("quality_policy") == quality_policy(hw_cfg["electrode_type"], cfg.get("quality") or {})
                     and rev_fresh
+                    and (sort_extra.get("sorter_name") == sorter or (sort_extra.get("quality_policy") or {}).get("profile") not in ("neuropixels", "microwire"))
+                    and diagnostics_valid(lay.sorting, sort_extra)
                 ):
-                    typer.echo(f"  [{rid}] reusing fresh sorting cache (pass --force to recompute)")
+                    from ..pair_review import inspect_state
+                    inspect_state(lay.sorting, sort_extra, require_resolved=False)
+                    typer.echo(f"  [{rid}] reusing fresh sorting cache")
+                    if "split_screen_policy" not in sort_extra and sorter != "mock_threshold":
+                        typer.echo(f"  [{rid}] Legacy cache. Run ephys split-review to check for possible split units.")
                     review_pages.append(str(rev_html_p))
                     continue
 
+            if plans is None and ctx.get("pair_source_project"):
+                raise ValueError("Refusing to replace reviewed pairs by re-sorting. Reapply the source CSV to a new project.")
             wbc_rec = _open_row_stream(row, "WBC", base_dir=ctx["project_dir"])
-            sort_recording(
+            sort_info = sort_recording(
                 wbc_rec,
                 recording_id=rid,
                 usable_channel_ids=usable_ids,
@@ -1430,12 +1510,21 @@ def register_project_commands(app: typer.Typer) -> None:
                 pipeline_cfg=cfg,
                 sorting_dir=lay.sorting,
                 prepared_wbc_dir=lay.prepared_wbc,
+                **({"pair_replay": plans[rid]} if plans is not None else {}),
                 input_reference_status=str(row.get("wb_input_reference", "unknown")),
                 region_by_channel=reg_map,
                 geometry_xy=geom_xy_rec,
                 recording_row=row,
                 base_dir=ctx["project_dir"],
             )
+            if sort_info and "wire_scan" in sort_info:
+                scan = sort_info["wire_scan"]
+                typer.echo(f"  [{rid}] {sort_info['wire_above_shifts']} cross-contact pairs above controls · "
+                           f"{scan['status']} · {scan['windows']} clean windows")
+            if sort_info and "n_overlap_pairs" in sort_info:
+                typer.echo(f"  [{rid}] {sort_info['n_overlap_pairs']} overlap pairs · "
+                           f"{sort_info['n_rp_insufficient_b']} grade B with insufficient RP evidence · "
+                           f"preview A {sort_info['preview_A']}")
             rev_info = export_unit_review(
                 review_dir=lay.review,
                 quality_metrics_path=lay.sorting / AUTOMATIC_METRICS_NAME,
@@ -1466,6 +1555,10 @@ def register_project_commands(app: typer.Typer) -> None:
                 review_pages=all_review_pages or review_pages,
                 cohort_review_html=str(cohort_html),
             )
+        pending = display(deriv, sources(deriv, pending_only=True))
+        if pending:
+            _update_state(ctx["project_dir"], phase="awaiting_pair_review", split_review_html=str(deriv / "split_review.html"))
+            return
         typer.echo("Upstream sorting finished. MANDATORY HUMAN REVIEW REQUIRED:")
         typer.echo(f"  Unified Cohort Review (recommended): {cohort_html}")
         for p in review_pages:
@@ -1478,6 +1571,7 @@ def register_project_commands(app: typer.Typer) -> None:
     @app.command("resume", rich_help_panel=PROJECT_PANEL)
     def resume_cmd(
         project: Annotated[Path, typer.Argument(help="Project folder.")],
+        unit_scope: Annotated[str, typer.Option("--unit-scope", help="Graded units after manual review: primary (A), extended (A+B). C remains review-only.")] = "primary",
         review_csv: Annotated[Path | None, typer.Option("--review-csv", help="Path to exported curation_overrides.csv (single-rec or cohort CSV)")] = None,
         phy_dir: Annotated[Path | None, typer.Option("--phy-dir", help="Phy curation directory (or parent dir with <recording_id>/ subfolders) containing cluster_group.tsv.")] = None,
         reviewer: Annotated[str | None, typer.Option("--reviewer", help="Reviewer name required when importing --phy-dir curation.")] = None,
@@ -1503,6 +1597,7 @@ def register_project_commands(app: typer.Typer) -> None:
                 f"Metadata or raw WBC/LFP input files changed since `ephys precheck` ({stale_pre}); run `ephys precheck` before `ephys upstream`."
             )
         pre_extra = pre_mf.get("extra") or {}
+        require_precheck_products(deriv, pre_extra)
         rec_sh_sha = pre_extra.get("experiment_sheet_sha256")
         if rec_sh_sha and ctx["sheet_path"].is_file() and full_sha256(ctx["sheet_path"]) != str(rec_sh_sha):
             raise RuntimeError(
@@ -1626,6 +1721,18 @@ def register_project_commands(app: typer.Typer) -> None:
             prepared_reviews: list[dict[str, Any]] = []
             for rid in rec_ids_list:
                 lay = RecordingLayout(deriv, rid, sorting_mode=mode, sorter=sorter)
+                expected = quality_policy(hw_cfg["electrode_type"], cfg.get("quality") or {})
+                if expected["profile"] == "neuropixels" or (
+                    expected["profile"] == "microwire" and sorter != "mock_threshold"
+                ):
+                    extra = (read_run_manifest(lay.sorting / "run_manifest.json") or {}).get("extra") or {}
+                    if (extra.get("quality_policy") != expected or extra.get("sorter_name") != sorter
+                            or not diagnostics_valid(lay.sorting, extra)):
+                        label = "Neuropixels" if expected["profile"] == "neuropixels" else "Microwire"
+                        raise RuntimeError(f"{rid}: {label} evidence changed. Run upstream and review again.")
+                from ..pair_review import inspect_state
+                pair_extra = (read_run_manifest(lay.sorting / "run_manifest.json") or {}).get("extra") or {}
+                inspect_state(lay.sorting, pair_extra, require_resolved=True)
                 ov_path = (
                     split_cohort_paths[rid]
                     if (review_csv is not None or phy_dir is not None)
@@ -1636,10 +1743,13 @@ def register_project_commands(app: typer.Typer) -> None:
                         review_dir=lay.review,
                         quality_metrics_path=lay.sorting / AUTOMATIC_METRICS_NAME,
                         overrides_csv_path=ov_path,
+                        unit_scope=unit_scope,
                         curation_cfg=cfg["curation"],
                     )
                 )
 
+            for prep in prepared_reviews:
+                typer.echo(f"Selection {prep['unit_scope']} · retained {prep['reviewed_count']} · included {len(prep['curated'])} · {prep['grade_counts']}")
             # Phase 2 + Phase 3 (Transactional + Locked): Snapshot every recording's review & features dir
             # plus bundle_lock.json under `_dir_commit_lock(deriv)` so concurrent precheck/resume calls
             # never interleave AND any failure cleanly rolls back ALL review decisions!
@@ -1720,6 +1830,10 @@ def register_project_commands(app: typer.Typer) -> None:
         typer.echo(f"Manual review verified! Locked CanonicalEphysBundle: {bundle_lock_path(deriv)}")
         typer.echo(f"  Recordings locked : {len(bundle.recording_ids)}")
 
+    from .advanced import register_advanced
+
+    register_advanced(app, PROJECT_PANEL, _resolve_context)
+
     @app.command("analyze", rich_help_panel=PROJECT_PANEL)
     def analyze_cmd(
         project: Annotated[Path, typer.Argument(help="Project folder or derivatives dir.")],
@@ -1792,6 +1906,9 @@ def register_project_commands(app: typer.Typer) -> None:
     def status_cmd(
         project: Annotated[Path, typer.Argument(help="Project folder.")],
         as_json: Annotated[bool, typer.Option("--json")] = False,
+        quick_qc: Annotated[bool, typer.Option(
+            "--quick-qc", help="Check QC file presence only. Contents remain unverified until full status or precheck."
+        )] = False,
     ) -> None:
         """Show per-recording QC, drift, sorting, manual review, and bundle-lock status."""
         ctx = _resolve_context(project)
@@ -1799,7 +1916,7 @@ def register_project_commands(app: typer.Typer) -> None:
         hw = ctx["hardware"]
         mode = str(hw.get("sorting_mode", "per_channel"))
         sorter = str(hw.get("sorter_name", "mountainsort5"))
-        lock_ok, lock_state, lock_reason, _ = verify_bundle_lock_status(deriv)
+        lock_ok, lock_state, lock_reason, verified = verify_bundle_lock_status(deriv)
         meta_rec_p = deriv / "metadata" / "recordings.csv"
         if meta_rec_p.is_file():
             meta_rec_df = read_table(meta_rec_p)
@@ -1851,13 +1968,61 @@ def register_project_commands(app: typer.Typer) -> None:
                     ln_sev = str(json.loads(ln_p.read_text(encoding="utf-8")).get("severity", "pending"))
                 except Exception:
                     ln_sev = "unknown"
+            lfp_sev = ln_sev
+            lfp_ln = lay.qc / "lfp_line_noise_summary.json"
+            if lfp_ln.exists():
+                try:
+                    lfp_sev = str(json.loads(lfp_ln.read_text(encoding="utf-8")).get("severity", "pending"))
+                except (OSError, ValueError, AttributeError):
+                    lfp_sev = "unknown"
+            pre_path = lay.qc / "precheck_recording_manifest.json"
+            pre = read_run_manifest(pre_path)
+            qc_state = "pending"
+            if pre_path.exists():
+                pre_info = (pre or {}).get("extra") or {}
+                valid = precheck_products_valid(lay, pre_info, presence_only=quick_qc)
+                qc_state = ("present_unverified" if quick_qc else "done") if valid else "stale"
+                if lock_ok and verified is not None and pre and "precheck_schema" not in pre_info:
+                    # Reuse the verified snapshot. Older frozen products lack the mutable cache inventory.
+                    if verified.lock_payload.get("precheck_schema") is None and rid in verified.recording_ids:
+                        qc_state = "legacy_locked"
+            sorting_state = "done" if q_auto_st.is_file() else "pending"
+            quality_stats = {}
+            if q_auto_st.is_file() and (cfg_st.get("quality") or {}).get("profile") == "neuropixels":
+                extra = (read_run_manifest(lay.sorting / "run_manifest.json") or {}).get("extra") or {}
+                policy = extra.get("quality_policy") or {}
+                if isinstance(policy, dict) and policy.get("version") == 4 and sorter != "mock_threshold":
+                    if (extra.get("sorter_name") != sorter or policy.get("profile") != "neuropixels"
+                            or not diagnostics_valid(lay.sorting, extra)):
+                        sorting_state = "stale"
+                    else:
+                        quality_stats = {k:extra.get(k) for k in ("n_overlap_pairs", "n_rp_insufficient_b","preview_A")}
+            from ..pair_review import inspect_state
+            if q_auto_st.is_file():
+                pair_extra = (read_run_manifest(lay.sorting / "run_manifest.json") or {}).get("extra") or {}
+                if "wire_scan" in pair_extra and sorter != "mock_threshold":
+                    if pair_extra.get("sorter_name") != sorter or not diagnostics_valid(lay.sorting, pair_extra):
+                        sorting_state = "stale"
+                    else:
+                        quality_stats = {k: pair_extra.get(k) for k in ("wire_pairs", "wire_above_shifts", "wire_scan")}
+                try:
+                    state = inspect_state(lay.sorting, pair_extra, require_resolved=False)
+                    if state:
+                        quality_stats.update(n_split_pairs=len(state["pending"]),
+                                             n_merged_pairs=pair_extra["n_merged_pairs"])
+                        if state["pending"]:
+                            rev_state = "pending_pairs"
+                except (KeyError, ValueError, TypeError, OSError):
+                    sorting_state = "stale"
             rows.append(
                 {
                     "recording_id": rid,
-                    "qc": "done" if (lay.artifacts / "bad_intervals.parquet").is_file() else "pending",
+                    "qc": qc_state,
+                    **quality_stats,
                     "drift_status": drift_stat,
                     "line_noise_severity": ln_sev,
-                    "sorting": "done" if q_auto_st.is_file() else "pending",
+                    "lfp_line_noise_severity": lfp_sev,
+                    "sorting": sorting_state,
                     "manual_review": rev_state,
                     "bundle_locked": lock_ok,
                     "bundle_status": lock_state,
@@ -1878,7 +2043,7 @@ def register_project_commands(app: typer.Typer) -> None:
         for r in rows:
             typer.echo(
                 f"  {r['recording_id']}: qc={r['qc']}, drift={r['drift_status']}, "
-                f"mains={r['line_noise_severity']}, sorting={r['sorting']}, review={r['manual_review']}"
+                f"mains={r['line_noise_severity']}, lfp_mains={r['lfp_line_noise_severity']}, sorting={r['sorting']}, review={r['manual_review']}"
             )
 
     @app.command("report", rich_help_panel=PROJECT_PANEL)

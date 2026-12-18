@@ -479,23 +479,11 @@ def test_p1_4_plexon_multistream_disambiguation_cache_and_event_extraction(tmp_p
 
     # 3) init_ephys_project populates wbc_stream_id, lfp_stream_id, Events sheet, and 6-decimal duration_s
     import ephysflow.cli_human.excel_sheet as es_mod
-    from ephysflow.io import StreamInfo
-
+    # Init uses the packet inventory independently of the waveform reader.
     monkeypatch.setattr(
         es_mod,
-        "inspect_recording",
-        lambda fp, recording_id, metadata_row=None: StreamInfo(
-            recording_id=recording_id,
-            file_path=str(fp),
-            file_format="plexon",
-            stream_domain="WBC",
-            sampling_rate_hz=40000.0,
-            n_channels=2,
-            n_frames=24228710,
-            duration_s=605.71775,
-            channel_ids=("WB01", "WB02"),
-            estimated_cache_gib=0.5,
-        ),
+        "scan_plx",
+        lambda fp, extract_events: dict(meta1, sampling_rate_hz=40000.0, n_channels=2, n_frames=24228710),
     )
     proj_dir = tmp_path / "proj_plx"
     init_ephys_project(dummy_plx, proj_dir)
@@ -1127,3 +1115,39 @@ def test_trmp8_cached_plexon_rawio_emits_zero_spikeinterface_init_deprecation_wa
         if "Importing classes at __init__ has been deprecated" in str(w.message)
     ]
     assert not dep_warns, f"Unexpected SpikeInterface deprecation warning(s): {dep_warns}"
+
+
+def test_tetrode_ppc_reused_coordinates_and_nonconsecutive_wiring():
+    """Local XY offsets on another tetrode cannot identify a nearest wire."""
+    channels = ["WB01", "WB02", "WB03", "WB04", "WB05", "WB06", "WB07", "WB08"]
+    groups = {"A": channels[::2], "B": channels[1::2]}
+    xy = [(0, 0), (12.5, 12.5), (0, 12.5), (12.5, 0)]
+    geometry = pd.DataFrame(
+        [(ch, *xy[i // 2]) for i, ch in enumerate(channels)], columns=["channel_id", "x_um", "y_um"]
+    )
+    t = np.arange(12000) / 1000
+    signals = np.column_stack([np.cos(2 * np.pi * t * 8 + j / 4) for j in range(len(channels))])
+    kwargs = dict(
+        recording_id="r",
+        unit_spike_trains={"u": np.arange(2.5, 9.5, 0.125)},
+        curated_units_df=pd.DataFrame({"unit_key": ["u"], "peak_channel_id": ["WB01"]}),
+        regions_df=pd.DataFrame({"channel_id": channels, "region": "Hippocampus"}),
+        geometry_df=geometry,
+        bands={"theta": (6.0, 10.0)},
+    )
+    # The zero-distance wire WB02 belongs to the other tetrode. WB03 on
+    # the correct tetrode is farther away than WB05 and WB07.
+    out = compute_spike_field_ppc(signals, 1000, channels, tetrode_groups=groups, **kwargs)
+    assert out.channel_id.tolist() == ["WB05"]
+    assert out.lfp_pairing_scope.tolist() == ["same_region_other_channel"]
+    same = compute_spike_field_ppc(
+        signals, 1000, channels, tetrode_groups=groups, prefer_other_channel_in_region=False, **kwargs
+    )
+    assert same.channel_id.tolist() == ["WB01"]
+    # A separate stream has its own geometry and no declared WBC group membership.
+    other = compute_spike_field_ppc(
+        signals, 1000, channels, tetrode_groups=groups, lfp_source_domain="LFP", **kwargs
+    )
+    assert other.channel_id.tolist() == ["WB02"]
+    with pytest.raises(ValueError, match="Ambiguous tetrode"):
+        compute_spike_field_ppc(signals, 1000, channels, tetrode_groups={**groups, "X": ["WB01"]}, **kwargs)

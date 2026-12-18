@@ -20,7 +20,8 @@ Fixes ALL P0 statistical bugs identified in v1:
 
 from __future__ import annotations
 
-from itertools import combinations, product
+from collections import Counter
+from itertools import combinations, permutations, product
 import math
 from typing import Any, Sequence
 import warnings
@@ -203,13 +204,50 @@ def _safe_mwu_min_p(n1: int, n2: int) -> float:
     return 0.0 if log_p < -745.0 else float(math.exp(log_p))
 
 
-def _safe_friedman_min_p(k_grp: int, n_complete: int) -> float:
-    if n_complete < 2 or k_grp < 2:
-        return np.nan
-    if n_complete <= 40 and k_grp <= 10:
-        return float(1 / (math.factorial(int(k_grp)) ** (int(n_complete) - 1)))
-    log_p = -(int(n_complete) - 1) * math.lgamma(int(k_grp) + 1)
-    return 0.0 if log_p < -745.0 else float(math.exp(log_p))
+def _friedman_tail(mat: np.ndarray, statistic: float) -> tuple[float, float, str]:
+    """Conditional permutation tail and its attainable minimum, allowing within-row ties."""
+    n, k = mat.shape
+    if k == 3 and n <= 20:
+        # Twice the centered ranks are integers. The third sum is determined
+        # by the first two. Equal permutations retain their multiplicities.
+        ranks = (2 * stats.rankdata(mat, axis=1) - 4).astype(int)
+        dist = {(0, 0): 1}
+        for row in ranks:
+            steps = Counter((int(x), int(y)) for x, y, _ in permutations(row))
+            nxt: Counter[tuple[int, int]] = Counter()
+            for (a, b), weight in dist.items():
+                for (x, y), count in steps.items():
+                    nxt[a + x, b + y] += weight * count
+            dist = nxt
+        mass: Counter[int] = Counter()
+        for (a, b), weight in dist.items():
+            mass[a*a + b*b + (a+b)**2] += weight
+        observed = int(np.sum(ranks.sum(axis=0)**2))
+        total = 6**n
+        return sum(w for score, w in mass.items() if score >= observed) / total, mass[max(mass)] / total, "exact_permutation"
+    # The maximum (with the same ties) aligns the ranks of every subject.
+    ordered = np.sort(mat, axis=1)
+    maximum = stats.friedmanchisquare(*ordered.T).statistic
+    return float(stats.chi2.sf(statistic, k - 1)), float(stats.chi2.sf(maximum, k - 1)), "chi_square"
+
+
+def _cohort_order(recordings: pd.DataFrame) -> tuple[list[str], str]:
+    """Explicit per-group indices take priority over deterministic display defaults."""
+    labels = sorted(recordings["group"].unique())
+    if "group_index" in recordings:
+        raw = recordings["group_index"].astype("string").str.strip().replace("", pd.NA)
+        if raw.notna().any():
+            values = pd.to_numeric(raw, errors="coerce")
+            by_group = values.groupby(recordings["group"])
+            if (not np.isfinite(values.to_numpy(float, na_value=np.nan)).all() or (by_group.nunique() != 1).any()
+                    or values.nunique() != len(labels)):
+                raise ValueError("group_index must be finite, complete, constant per group and distinct across groups")
+            return by_group.first().sort_values().index.tolist(), "group_index"
+    # Preserve the conventional two-arm presets supported by the recipes.
+    for first, second in (("Vehicle", "Drug"), ("Pre", "Post")):
+        if labels == sorted([first, second]):
+            return [first, second], "preset"
+    return labels, "label_sort"
 
 
 def _safe_kw_min_p(ns_arr: Sequence[int]) -> float:
@@ -532,6 +570,7 @@ class SubjectInferenceEngine:
             if rec[req].isna().any() or rec[req].astype(str).str.strip().eq("").any():
                 raise ValueError(f"recordings table contains missing or blank value(s) in column {req!r}")
             rec[req] = rec[req].astype(str).str.strip()
+        self.group_order, self.group_order_source = _cohort_order(rec)
         self.recordings = rec
         self.experimental_design = experimental_design
         self.minimum_n_for_test = int(minimum_n_for_test)
@@ -1077,7 +1116,7 @@ class SubjectInferenceEngine:
         df["analysis_label"] = df["analysis_label"].astype(str).str.strip()
         if "group" in df.columns:
             df["group"] = df["group"].astype(str).str.strip()
-        known_groups = list(dict.fromkeys(self.recordings["group"].astype(str).str.strip().tolist()))
+        known_groups = self.group_order
         known_group_set = set(known_groups)
         if group_order is not None:
             groups = [str(g).strip() for g in group_order]
@@ -1163,6 +1202,9 @@ class SubjectInferenceEngine:
                 "inference_unit_type": unit_level_tag if is_sub_animal else "animal",
                 "minimum_n_for_test": int(self.minimum_n_for_test),
                 "n_groups": len(groups),
+                "group_order_source": "explicit" if group_order is not None else self.group_order_source,
+                "contrast_reference": groups[0] if len(groups) == 2 else "",
+                "contrast_comparison": groups[1] if len(groups) == 2 else "",
             }
             arrays: list[np.ndarray] = []
             for g in groups:
@@ -1390,11 +1432,9 @@ class SubjectInferenceEngine:
                     row["effect_size_name"] = "kendalls_w"
                     row["effect_size"] = np.nan
                     k_grp = len(groups)
-                    min_f_p = _safe_friedman_min_p(k_grp, n_complete)
-                    row["min_achievable_p_value"] = min_f_p
-                    row["alpha_0p05_achievable"] = bool(
-                        n_complete >= self.minimum_n_for_test and np.isfinite(min_f_p) and min_f_p <= 0.05
-                    )
+                    row["min_achievable_p_value"] = np.nan
+                    row["alpha_0p05_achievable"] = False
+                    row["friedman_method"] = "not_estimable"
                     chi2_v = np.nan
                     p_v = np.nan
                     if n_complete >= 2:
@@ -1412,7 +1452,12 @@ class SubjectInferenceEngine:
                             try:
                                 f_res = stats.friedmanchisquare(*[mat_fs[:, j] for j in range(k_grp)])
                                 chi2_v = float(f_res.statistic)
-                                p_v = float(f_res.pvalue)
+                                p_v, min_f_p, method = _friedman_tail(mat_fs, chi2_v)
+                                row["friedman_method"] = method
+                                row["min_achievable_p_value"] = min_f_p
+                                row["alpha_0p05_achievable"] = bool(
+                                    n_complete >= self.minimum_n_for_test and min_f_p <= 0.05
+                                )
                             except ValueError:
                                 chi2_v = np.nan
                                 p_v = np.nan
@@ -1564,9 +1609,17 @@ class SubjectInferenceEngine:
                         "stratify by condition/group before computing paired contrasts."
                     )
                 shared = sorted(set(r_df.index) & set(c_df.index))
+                available = int(sub["inference_unit_id"].nunique())
+                if not is_sub_animal:
+                    cohort = self.recordings if grp_name is None else self.recordings[self.recordings["group"] == grp_name]
+                    available = int(cohort["animal_id"].nunique())
                 base_row: dict[str, Any] = {
                     "group": grp_name if grp_name is not None else "all",
                     "contrast": f"{comp_lab}_vs_{ref_lab}",
+                    "n_eligible": available,
+                    "n_reference": int(_to_finite_float_series(r_df[value_column]).notna().sum()),
+                    "n_comparison": int(_to_finite_float_series(c_df[value_column]).notna().sum()),
+                    "n_unpaired_dropped": available,
                     "endpoint": value_column,
                     "primary_test": pt_norm,
                     "minimum_n_for_test": int(self.minimum_n_for_test),
@@ -1638,6 +1691,7 @@ class SubjectInferenceEngine:
                     {
                         **base_row,
                         "n_pairs": n_pairs,
+                        "n_unpaired_dropped": available - n_pairs,
                         "mean_paired_delta": float(np.mean(deltas)) if n_pairs else np.nan,
                         "median_paired_delta": float(np.median(deltas)) if n_pairs else np.nan,
                         "sd_paired_delta": float(np.std(deltas, ddof=1)) if n_pairs >= 2 else np.nan,
@@ -1932,6 +1986,9 @@ class SubjectInferenceEngine:
           each animal's profile across levels, and tests non-zero level variation via
           within-animal sign-flipping (exact enumeration of all 2^N flips for 2^N <= exact_max_perms,
           else Monte Carlo).
+        - Three or more paired conditions: permute whole condition profiles within
+          each complete subject over shared levels, assuming exchangeable centered
+          profiles under the interaction null. Report exclusions explicitly.
         - `independent` design (`6 <= N < 10`): exact enumeration over all C(N, n1)
           group assignments when C(N, n1) <= exact_max_perms (2 groups), else Monte Carlo.
         - `independent` design (`N >= 10`): animal-clustered GEE (`bias_reduced` for
@@ -1946,7 +2003,7 @@ class SubjectInferenceEngine:
         work = work.dropna(subset=[value_column])
 
         n_animals = int(work["inference_unit_id"].nunique())
-        groups = list(dict.fromkeys(work["group"].tolist()))
+        groups = [g for g in self.group_order if g in set(work["group"])]
         levels = list(dict.fromkeys(work["analysis_label"].tolist()))
         n_groups = len(groups)
         n_levels = len(levels)
@@ -1984,10 +2041,66 @@ class SubjectInferenceEngine:
         if n_groups < 2 or n_levels < 2:
             return _ret_omni(row)
 
-        # ---- Paired within-subject 2 x M interaction ----
+        if eff_omni_design == "paired" and n_groups != len(self.group_order):
+            row.update(test_status="not_estimable_missing_conditions", n_groups_dropped=len(self.group_order) - n_groups)
+            return _ret_omni(row)
+
+        # ---- Paired within-subject condition x level interaction ----
         if eff_omni_design == "paired":
-            if n_groups != 2:
-                row["test_status"] = "unsupported_paired_n_groups!=2"
+            if n_groups > 2:
+                # Establish the common trial grid before dropping incomplete animals.
+                shared = sorted(set.intersection(*[
+                    set(work.loc[work["group"] == g, "analysis_label"]) for g in groups
+                ]))
+                row.update(n_levels=len(shared), n_levels_dropped=n_levels - len(shared),
+                           primary_test="paired_profile_permutation_interaction")
+                if len(shared) < 2:
+                    row.update(n_animals=0, n_unpaired_dropped=n_animals,
+                               test_status="not_estimable_insufficient_shared_levels")
+                    return _ret_omni(row)
+                grid = pd.MultiIndex.from_product([groups, shared])
+                panel = work.pivot_table(index="inference_unit_id", columns=["group", "analysis_label"],
+                                         values=value_column, aggfunc="mean").reindex(columns=grid).dropna()
+                n = len(panel)
+                row.update(n_animals=n, n_unpaired_dropped=n_animals - n)
+                if n < self.minimum_n_for_test:
+                    row["test_status"] = f"descriptive_underpowered_n<{self.minimum_n_for_test}"
+                    return _ret_omni(row)
+                x = panel.to_numpy(dtype=float, copy=True).reshape(n, n_groups, len(shared))
+                scale = float(np.max(np.abs(x)))
+                if scale:
+                    x /= scale
+                x -= x.mean(axis=2, keepdims=True)
+                x -= x.mean(axis=1, keepdims=True)
+                norm = n * float(np.sum(x*x))
+                if norm <= 1e-24 * x.size:
+                    row.update(test_status="not_estimable_zero_variance")
+                    return _ret_omni(row)
+
+                def score(profiles: np.ndarray) -> float:
+                    return float(np.sum(profiles.sum(axis=0)**2) / norm)
+
+                observed = score(x)
+                # Fix one subject's order: the score is invariant to common relabelling.
+                exact = (n-1) * math.lgamma(n_groups+1) <= math.log(max(1, exact_max_perms)) + 1e-12
+                if exact:
+                    draws = product(permutations(range(n_groups)), repeat=n-1)
+                    count = math.factorial(n_groups)**(n-1)
+                else:
+                    count = int(n_permutations)
+                    if count <= 0:
+                        raise ValueError("n_permutations must be positive")
+                    rng = np.random.default_rng(self.random_seed)
+                    draws = (rng.random((n-1, n_groups)).argsort(axis=1) for _ in range(count))
+                ge = 0
+                subjects = np.arange(1, n)[:, None]
+                shuffled = x.copy()
+                for draw in draws:
+                    shuffled[1:] = x[subjects, np.asarray(draw, dtype=int)]
+                    ge += score(shuffled) >= observed - 1e-12
+                row.update(statistic=observed, p_value=ge / count if exact else (ge + 1) / (count + 1),
+                           primary_test=("exact" if exact else "monte_carlo") + "_paired_profile_permutation_interaction",
+                           n_permutations_evaluated=count, test_status="tested")
                 return _ret_omni(row)
             g1, g2 = groups[0], groups[1]
             p1 = work.loc[work["group"] == g1].pivot_table(index="inference_unit_id", columns="analysis_label", values=value_column, aggfunc="mean")

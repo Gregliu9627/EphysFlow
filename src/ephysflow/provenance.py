@@ -268,6 +268,10 @@ def write_run_manifest(
         ),
         "extra": extra or {},
     }
+    # Editable installs can leave an older .egg-info beside the source tree.
+    if payload["packages"]["ephysflow"] != __version__:
+        payload["ephysflow_distribution_version"] = payload["packages"]["ephysflow"]
+        payload["packages"]["ephysflow"] = __version__
     p = Path(output_path)
     p.parent.mkdir(parents=True, exist_ok=True)
     serialized = json.dumps(_canonicalize_for_json(payload), indent=2, ensure_ascii=False) + "\n"

@@ -97,6 +97,27 @@ class PhenotypeTaxonomyEngine:
             vals_c = pd.to_numeric(df[c], errors="coerce").to_numpy(float)
             valid_mask &= pd.Series(np.isfinite(vals_c), index=df.index)
 
+        return self._fit_strata(df, feat_cols, valid_mask, recordings_df, "waveform", "W")
+
+    def fit_feature_strata(
+        self, units_df: pd.DataFrame, features: list[str], *, family: str, recordings_df: pd.DataFrame
+    ) -> tuple[pd.DataFrame, pd.DataFrame, dict[str, Any]]:
+        """Apply the same anonymous null and stability checks to a prespecified non-waveform feature set."""
+        if family not in {"activity", "response"} or not features or set(features) & {
+            "animal_id", "group", "recording_id", "unit_key", "unit_id", "condition"
+        }:
+            raise ValueError("Expected continuous activity or response features, without metadata")
+        df = units_df.copy()
+        df[features] = df[features].apply(pd.to_numeric, errors="coerce")
+        valid = pd.Series(np.isfinite(df[features].to_numpy(float)).all(axis=1), index=df.index)
+        return self._fit_strata(df, features, valid, recordings_df, family, family[0].upper())
+
+    def _fit_strata(self, df, feat_cols, valid_mask, recordings_df, family, prefix):
+        cluster = family + "_cluster"
+        posterior = cluster + "_posterior"
+        continuum = f"single_{family}_continuum"
+        invalid = family + "_invalid"
+        ambiguous = family + "_ambiguous"
         # Sort valid units deterministically by unit_key so clustering & RNG subsampling are
         # 100% invariant to input DataFrame row order.
         valid_df = df.loc[valid_mask].copy()
@@ -142,8 +163,8 @@ class PhenotypeTaxonomyEngine:
 
         if n_valid < 2 * self.min_cluster_size:
             out = df.copy()
-            out["waveform_cluster"] = np.where(valid_mask, "single_waveform_continuum", "waveform_invalid")
-            out["waveform_cluster_posterior"] = np.where(valid_mask, 1.0, np.nan)
+            out[cluster] = np.where(valid_mask, continuum, invalid)
+            out[posterior] = np.where(valid_mask, 1.0, np.nan)
             meta = {
                 "best_k": 1,
                 "selection_reason": "insufficient_valid_units_for_k>1",
@@ -274,37 +295,37 @@ class PhenotypeTaxonomyEngine:
 
         # Assign width-ordered anonymous W1, W2, ...
         if best_k == 1:
-            valid_df["waveform_cluster"] = "single_waveform_continuum"
-            valid_df["waveform_cluster_posterior"] = 1.0
+            valid_df[cluster] = continuum
+            valid_df[posterior] = 1.0
         else:
-            width_col = "trough_to_peak_ms_upsampled" if "trough_to_peak_ms_upsampled" in valid_df.columns else feat_cols[0]
+            width_col = "trough_to_peak_ms_upsampled" if "trough_to_peak_ms_upsampled" in feat_cols else feat_cols[0]
             medians = {
                 lab: float(np.nanmedian(valid_df.loc[best_labels == lab, width_col].to_numpy(float)))
                 for lab in np.unique(best_labels)
             }
             ordered = [lab for lab, _ in sorted(medians.items(), key=lambda item: item[1])]
-            lmap = {lab: f"W{i + 1}" for i, lab in enumerate(ordered)}
+            lmap = {lab: f"{prefix}{i + 1}" for i, lab in enumerate(ordered)}
             cl_names = [
-                lmap[int(lab)] if (math.isfinite(float(p)) and float(p) >= self.min_posterior) else "waveform_ambiguous"
+                lmap[int(lab)] if (math.isfinite(float(p)) and float(p) >= self.min_posterior) else ambiguous
                 for lab, p in zip(best_labels, best_post)
             ]
-            valid_df["waveform_cluster"] = cl_names
-            valid_df["waveform_cluster_posterior"] = best_post
+            valid_df[cluster] = cl_names
+            valid_df[posterior] = best_post
 
         df["unit_key"] = df["unit_key"].astype(str)
         out = df.merge(
-            valid_df[["unit_key", "waveform_cluster", "waveform_cluster_posterior"]],
+            valid_df[["unit_key", cluster, posterior]],
             on="unit_key",
             how="left",
             validate="one_to_one",
         )
-        out["waveform_cluster"] = out["waveform_cluster"].fillna("waveform_invalid")
+        out[cluster] = out[cluster].fillna(invalid)
         meta = {
             "best_k": int(best_k),
             "selection_reason": best_reason,
             "n_valid": n_valid,
             "features_used": list(feat_cols),
-            "interpretation": "Anonymous extracellular morphology only; not verified molecular or E/I identity.",
+            "interpretation": ("Anonymous extracellular morphology only; not verified molecular or E/I identity." if family == "waveform" else "Exploratory descriptive groups only."),
         }
         return out, pd.DataFrame(diag_rows), meta
 

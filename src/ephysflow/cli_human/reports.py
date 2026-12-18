@@ -14,6 +14,7 @@ from .. import __version__
 from ..contracts import read_table
 from ..core.bundle import verify_bundle_lock_status
 from ..paths import bundle_lock_path, list_recording_ids
+from ..review import ISI_FRACTION_ALERT, ISI_RATIO_ALERT
 from ..provenance import full_sha256, read_run_manifest, stale_manifest_inputs
 
 _CSS = """
@@ -47,6 +48,39 @@ def _badge(text: str, cls: str = "muted") -> str:
     return f'<span class="badge {cls}">{escape(text)}</span>'
 
 
+def _adc_panel(rid: str, folder: Path) -> str:
+    """Report effective channel decisions, including exceptions revoked by a full scan."""
+    table = folder / "artifacts" / "channel_qc_effective.parquet"
+    if not table.is_file():
+        return ""
+    df = read_table(table)
+    if df.empty or "adc_mode" not in df:
+        return ""
+    warnings = df.channel_warning.fillna("").astype(str)
+    candidates = df.adc_exception_candidate
+    kept = df.adc_exception_applied & df.is_usable
+    rows = []
+    for r in df[candidates | warnings.ne("")].itertuples():
+        def fmt(val, unit=""):
+            return f"{val:.3g}{unit}" if np.isfinite(val) else "—"
+
+        decision = "Exception kept" if r.adc_exception_applied and r.is_usable else (
+            "Usable" if r.is_usable else "Excluded")
+        values = [str(r.channel_id), decision, fmt(100*r.adc_equal_fraction, "%"), fmt(r.adc_step_counts),
+                  fmt(r.adc_zero_ratio), fmt(r.adc_max_hold_ms), fmt(getattr(r, "full_scan_max_hold_ms", np.nan)),
+                  fmt(r.hf_probe_ratio), fmt(r.hf_neighbor_ratio), str(r.channel_warning or r.qc_reason)]
+        rows.append("<tr>" + "".join(f"<td>{escape(v)}</td>" for v in values) + "</tr>")
+    return (
+        f"<details><summary>{escape(rid)} · {escape(str(df.adc_mode.iloc[0]))} · "
+        f"{int(candidates.sum())} sampled candidates · {int(kept.sum())} exceptions kept · "
+        f"{int(warnings.ne('').sum())} warnings</summary>"
+        "<table><thead><tr><th>Contact</th><th>Effective</th><th>Equal</th><th>Step (counts)</th>"
+        "<th>Zero ratio</th><th>Hold (ms)</th><th>Full scan (ms)</th><th>HF / probe</th>"
+        "<th>HF / local</th><th>Warning or QC</th></tr></thead><tbody>"
+        + ("".join(rows) or '<tr><td colspan="10">No flagged contacts</td></tr>') + "</tbody></table></details>"
+    )
+
+
 def generate_qc_report_html(derivatives: str | Path, *, output_path: str | Path | None = None) -> Path:
     root = Path(derivatives).expanduser().resolve()
     out = Path(output_path).expanduser().resolve() if output_path else (root / "qc_report.html")
@@ -71,10 +105,14 @@ def generate_qc_report_html(derivatives: str | Path, *, output_path: str | Path 
     total_demoted = 0
     n_drift_warn = 0
     n_mains_warn = 0
+    sensitivity_rows: list[str] = []
+    adc_panels = []
 
     for rid in rec_ids:
         rroot = root / "recordings" / rid
         qc_sum = _load_json(rroot / "qc" / "qc_summary.json")
+        if qc_sum.get("neuropixels_adc_mode"):
+            adc_panels.append(_adc_panel(rid, rroot))
         art_sum = _load_json(rroot / "artifacts" / "artifact_scan_summary.json")
         ln_sum = _load_json(rroot / "qc" / "line_noise_summary.json")
         dr_sum = _load_json(rroot / "drift_audit" / "drift_audit_summary.json")
@@ -87,12 +125,29 @@ def generate_qc_report_html(derivatives: str | Path, *, output_path: str | Path 
         sh_pct = float(art_sum.get("shared_bad_fraction", 0.0)) * 100.0
 
         ln_sev = str(ln_sum.get("severity", "unknown"))
-        if ln_sev in {"moderate", "high"}:
+        fp_ln = _load_json(rroot / "qc" / "lfp_line_noise_summary.json") or ln_sum
+        if ln_sev in {"moderate", "high"} or fp_ln.get("severity") in {"moderate", "high"}:
             n_mains_warn += 1
         ln_badge = _badge(
             f"{ln_sev} ({ln_sum.get('max_prominence_db', 0)} dB)",
             "ok" if ln_sev == "clean" else ("warn" if ln_sev == "moderate" else "err"),
         )
+
+        hz = fp_ln.get("dominant_mains_hz")
+        if hz:
+            ln_badge += f'<br>LFP {float(hz):g} Hz ({float(fp_ln.get("max_prominence_db", 0)):.1f} dB)'
+        table = rroot / "lfp" / "lfp_notch_sensitivity.parquet"
+        if table.is_file():
+            sensitivity = read_table(table)
+            for band, group in sensitivity.groupby("band", sort=False):
+                values = group[["band_power_change_pct", "band_power_fraction_change_pct",
+                                "total_power_1_100_change_pct"]].median()
+                cells = "".join(f"<td>{v:+.3f}%</td>" if np.isfinite(v) else "<td>n/a</td>" for v in values)
+                primary = "on" if group["primary_notched"].iloc[0] else "off"
+                sensitivity_rows.append(
+                    f'<tr><td>{escape(rid)}</td><td>{escape(str(band))}</td>'
+                    f'<td>{group["mains_hz"].iloc[0]:g} Hz</td><td>{primary}</td>{cells}</tr>'
+                )
 
         d_stat = str(dr_sum.get("primary_status", "pending"))
         if d_stat in {"AMPLITUDE_DRIFT_OR_MICROMOTION", "THRESHOLD_NOISE_DRIFT"}:
@@ -112,6 +167,38 @@ def generate_qc_report_html(derivatives: str | Path, *, output_path: str | Path 
             f"<td>{d_badge}</td></tr>"
         )
 
+    sensitivity_section = ""
+    if n_mains_warn:
+        sensitivity_section = (
+            "<h2>Line noise and normalized power</h2>"
+            "<p>Check the absolute band power and the 1–100 Hz denominator together. "
+            "A mains peak can change relative power even outside the affected band. "
+            "Keep a prespecified notch policy across groups.</p>"
+        )
+    if sensitivity_rows:
+        sensitivity_section += (
+            "<p>Channel median change when switching the notch from off to on, using the same masks. "
+            "Primary identifies the setting used for the main results.</p>"
+            "<table><thead><tr><th>Recording</th><th>Band</th><th>Notch</th><th>Primary</th>"
+            "<th>Absolute power</th><th>Relative power</th><th>Total 1–100 Hz</th></tr></thead>"
+            "<tbody>" + "".join(sensitivity_rows) + "</tbody></table>"
+        )
+    adc_section = (
+        "<h2>Neuropixels AP contact evidence</h2>"
+        "<p>Audit keeps the repeat gate. Guarded can rescue borderline contacts with compatible integer steps "
+        "and nearby spectral evidence. Full scans revoke exceptions for holds ≥0.5 ms. "
+        "Zero ratio compares zero steps with the mean count at ±1 estimated step. "
+        "HF uses the upper fifth of the Nyquist band. Warnings require inspection. A dash means unavailable.</p>"
+        + "".join(adc_panels)
+    ) if adc_panels else ""
+    group_info = ""
+    if meta_recs_p.is_file() and "group" in meta_df and not meta_df.empty:
+        from ..downstream.inference import _cohort_order
+        order, source = _cohort_order(meta_df)
+        if len(order) == 2:
+            group_info = (f"<p>Default comparison uses {escape(str(order[1]))} minus {escape(str(order[0]))} "
+                          f"({escape(source)}). Check Recordings.group_index before inference.</p>")
+
     html = f"""<!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8"/><title>EphysFlow Pre-Sorting QC Report</title><style>{_CSS}</style></head>
 <body><div class="wrap">
@@ -123,9 +210,13 @@ def generate_qc_report_html(derivatives: str | Path, *, output_path: str | Path 
   <div class="card"><div class="k">Line-Noise Warnings</div><div class="v">{n_mains_warn}</div></div>
   <div class="card"><div class="k">Drift Warnings</div><div class="v">{n_drift_warn}</div></div>
 </div>
+{group_info}
 <h2>Per-Recording Precheck Overview</h2>
 <table><thead><tr><th>Recording ID</th><th>Duration</th><th>Usable / Total Ch</th><th>Closed-Loop Demoted</th><th>Shared Artifact %</th><th>Mains Diagnosis</th><th>Long-Horizon Drift</th></tr></thead>
 <tbody>{"".join(rows_html) or '<tr><td colspan="7">No recordings found</td></tr>'}</tbody></table>
+<p>Drift labels are screening flags. Stable noise and changing threshold counts alone do not establish biological modulation.</p>
+{adc_section}
+{sensitivity_section}
 </div></body></html>
 """
     out.write_text(html, encoding="utf-8")
@@ -181,6 +272,96 @@ def inspect_recipe_freshness(derivatives: str | Path) -> tuple[list[str], list[d
     return completed, stale
 
 
+def _retention_evidence(root: Path, recs: dict[str, Any], locked: bool) -> tuple[str, str]:
+    """Summarize only frozen evidence. Absent or incomplete fields are unknown."""
+    if not locked or not recs:
+        return "", "Current retained-unit evidence is unavailable until the bundle is locked."
+
+    def counts(frame: pd.DataFrame) -> list[int | None]:
+        if frame.empty:
+            return [0, 0, 0, 0]
+        tiers = frame.get("auto_tier", pd.Series(index=frame.index, dtype=str)).fillna("")
+        labels = frame.get("kilosort_label", pd.Series(index=frame.index, dtype=str)).fillna("").astype(str).str.strip().str.lower()
+        quality = frame.reindex(columns=["isi_violation_fraction", "isi_violations_ratio"]).apply(pd.to_numeric, errors="coerce")
+        high = (quality.iloc[:, 0] > ISI_FRACTION_ALERT) | (quality.iloc[:, 1] > ISI_RATIO_ALERT)
+        known_tiers = tiers.isin(["strict_sua", "usable_responsive"]).all()
+        return [
+            int((tiers == "strict_sua").sum()) if known_tiers else None,
+            int((tiers == "usable_responsive").sum()) if known_tiers else None,
+            int(high.sum()) if np.isfinite(quality.to_numpy(dtype=float)).all() else None,
+            int((labels == "mua").sum()) if labels.ne("").all() else None,
+        ]
+
+    rows = {}
+    for rid, info in recs.items():
+        rel = ((info.get("artifacts") or {}).get("curated_units") or {}).get("relpath")
+        if rel and (root / rel).is_file():
+            rows[rid] = counts(read_table(root / rel))
+        else:
+            rows[rid] = [None] * 4
+
+    def show(value: int | None) -> str:
+        return str(value) if value is not None else "unavailable"
+
+    labels = ("strict_sua", "usable_responsive", "High ISI", "Kilosort mua")
+    totals = [show(sum(col) if None not in col else None) for col in zip(*rows.values())]
+    note = (
+        "Counts by tier and overlapping quality flag were "
+        + ", ".join(f"{label} {total}" for label, total in zip(labels, totals))
+        + ". High ISI flags a violation fraction above 2% or a normalized ratio above 0.5. "
+        "Neither retention nor an automatic tier establishes single-unit isolation or stimulus responsiveness."
+    )
+    table = (
+        "<h3>Evidence for included candidates</h3><table><thead><tr><th>Recording ID</th>"
+        + "".join(f"<th>{label}</th>" for label in labels)
+        + "</tr></thead><tbody>"
+        + "".join(
+            f"<tr><td>{escape(rid)}</td>" + "".join(f"<td>{show(v)}</td>" for v in values) + "</tr>"
+            for rid, values in rows.items()
+        )
+        + "</tbody></table>"
+    )
+    graded = [r for r in recs.values() if r.get("unit_scope") in {"primary", "extended"}]
+    if any(r.get("unit_scope", "legacy") == "legacy" for r in recs.values()):
+        graded = [r for r in graded if r.get("n_review_retained", 0) or r.get("n_curated_sua_units", 0)]
+    if graded:
+        scopes = ", ".join(sorted({r["unit_scope"] for r in graded}))
+        retained = sum(r["n_review_retained"] for r in graded)
+        counts_by_grade = ", ".join(f"{g} {sum(r['retained_by_grade'].get(g,0) for r in graded)}" for g in "ABC")
+        note += (f" Of {retained} manually retained candidates ({counts_by_grade}), the locked analysis scope was {scopes}."
+                 " Primary includes A only. Extended includes A and B. C remains review-only.")
+    np_policies = [r.get("quality_policy") or {} for r in graded]
+    current = [p for p in np_policies if p.get("profile") == "neuropixels" and p.get("version") == 4]
+    if current:
+        modes = ", ".join(sorted({p["neuropixels_adc_mode"] for p in current}))
+        thresholds = ", ".join(sorted({str(p["min_local_separation"]) for p in current}))
+        note += (f" Neuropixels v4 used AP contact mode {modes} and local separation threshold {thresholds}. "
+                 "All cluster pairs within each recording were screened on common clean segments with at least "
+                 "50 spikes per train. One-to-one matches within ±0.5 ms covering at least half of a train "
+                 "excluded that cluster from SUA and precluded grade A for its partner. "
+                 "Insufficient refractory evidence means even zero violations would not support the limit.")
+    wire = [p for p in np_policies if p.get("profile") == "microwire" and p.get("version") == 5]
+    if wire:
+        note += (f" Microwire v5 screening covered {len(wire)} recording(s). Cross-contact matching "
+                 "used one-to-one coincidences within ±0.1 ms on shared clean segments ≥200 ms, "
+                 "with ≥50 spikes per train. Matching ≥50% of a unit's spikes at ≥2 times the largest "
+                 "of eight within-segment circular shift counts limited that unit to grade C. "
+                 "A less-overlapping peer was limited to B. Shared spectral peaks and waveform residuals, "
+                 "where available, were review aids only. No predicted component was subtracted from analysis data.")
+    screens = [r["split_screen"] for r in recs.values() if "split_screen" in r]
+    if screens:
+        merged = sum(s["n_merge"] for s in screens)
+        separate = sum(s["n_separate"] for s in screens)
+        note += (f" Screening for possible split units covered {len(screens)} recording(s) before scope selection."
+                 " It compared grade A/B clusters within a common mask using template and footprint similarity,"
+                 " short-lag cross-correlations and pooled interspike intervals."
+                 f" Reviewers selected {merged} merge(s) and kept {separate} pair(s) separate across all rounds.")
+        if merged:
+            note += (" Merged spike times were pooled without shifts or deletions. Waveforms and quality grades"
+                     " were recomputed before fresh manual review.")
+    return table, note
+
+
 def generate_summary_and_methods(derivatives: str | Path) -> tuple[Path, Path]:
     """Generate `summary_report.html` and auto-populated English `methods_draft.md`."""
     root = Path(derivatives).expanduser().resolve()
@@ -190,7 +371,10 @@ def generate_summary_and_methods(derivatives: str | Path) -> tuple[Path, Path]:
     total_units = sum(int(r.get("n_curated_sua_units", 0)) for r in recs.values())
     reviewers = sorted({rev for r in recs.values() for rev in (r.get("reviewers") or [])})
 
+    from .result_figures import render_results
+
     recipe_names, stale_recipes = inspect_recipe_freshness(root)
+    figures_html = render_results(root, recipe_names, lock)
     stale_names = [r["recipe"] for r in stale_recipes]
     relock_methods_note = (
         " Bundle status: PENDING RE-LOCK (metadata or upstream QC/LFP changed since bundle_lock.json was frozen; run `ephys resume` before final reporting)."
@@ -270,6 +454,7 @@ def generate_summary_and_methods(derivatives: str | Path) -> tuple[Path, Path]:
     # Inspect actual spike bandpass cutoffs, taper/padding parameters, curation source (Phy vs HTML),
     # and observed psd_method_used across locked manifests/tables.
     bp_cutoffs: set[tuple[float, float]] = set()
+    ks_pre_ref_cutoffs: set[float] = set()
     taper_vals: set[float] = set()
     obs_psd_methods: set[str] = set()
     used_phy_curation = False
@@ -298,6 +483,11 @@ def generate_summary_and_methods(derivatives: str | Path) -> tuple[Path, Path]:
                 scfg = smf_cfg.get("sorting") or {}
                 lo_bp = float(fcfg.get("spike_low_hz", scfg.get("bandpass_min_hz", 300.0)))
                 hi_bp = float(fcfg.get("spike_high_hz", scfg.get("bandpass_max_hz", 6000.0)))
+                if lock.get("sorter") == "kilosort4":
+                    if spike_ref == "cmr":
+                        ks_pre_ref_cutoffs.add(lo_bp)
+                    lo_bp = float(fcfg.get("waveform_low_hz", lo_bp))
+                    hi_bp = float(fcfg.get("waveform_high_hz", hi_bp))
                 rec_sf_info = actual_rates_map.get(str(rid_m)) or {}
                 wbc_sf_m = float(rec_sf_info.get("wbc_sampling_rate_hz", 0.0) or 0.0)
                 if wbc_sf_m > 0.0:
@@ -338,6 +528,12 @@ def generate_summary_and_methods(derivatives: str | Path) -> tuple[Path, Path]:
         bandpass_clause = " (" + ", ".join(f"{lo_b:g}–{hi_b:g} Hz" for lo_b, hi_b in sorted(bp_cutoffs)) + ")"
     else:
         bandpass_clause = ""
+    filter_description = f"Bandpass filtering{bandpass_clause} was applied to the spike sorting input."
+    if lock.get("sorter") == "kilosort4":
+        filter_description = f"The separate waveform extraction branch used bandpass filtering{bandpass_clause}."
+        if ks_pre_ref_cutoffs:
+            cuts = ", ".join(f"{v:g}" for v in sorted(ks_pre_ref_cutoffs))
+            filter_description += f" Before common median referencing, the sorting branch removed low frequencies (lower cutoff {cuts} Hz)."
     taper_label = (
         f"{next(iter(taper_vals)):g} ms"
         if len(taper_vals) == 1
@@ -354,7 +550,7 @@ def generate_summary_and_methods(derivatives: str | Path) -> tuple[Path, Path]:
     elif used_phy_curation:
         curation_iface = "Phy (`cluster_group.tsv` / `cluster_info.tsv` imported via `ephys resume --phy-dir`)"
     else:
-        curation_iface = "the offline `unit_review.html` / `cohort_unit_review.html` interface"
+        curation_iface = "the offline review workflow (HTML export or completed CSV)"
     psd_fallback_note = (
         f" (observed methods: {', '.join(sorted(obs_psd_methods))})"
         if (obs_psd_methods and obs_psd_methods != {psd_method})
@@ -441,13 +637,23 @@ def generate_summary_and_methods(derivatives: str | Path) -> tuple[Path, Path]:
         else ""
     )
 
+    evidence_table, evidence_note = _retention_evidence(root, recs, lock_ok)
+    review_statement = (
+        f"Manual review decisions recorded via {curation_iface} yielded {total_units} included candidates after scope selection "
+        f"(reviewers {', '.join(reviewers) or 'recorded in curation_status.json'}). "
+        "SHA-256 checksums in `bundle_lock.json` bind the reviewed inputs."
+        if lock_ok else (
+            "The current review lock has not been verified."
+            + (f" Unverified review notes indicate use of {curation_iface}." if used_phy_curation else "")
+        )
+    )
     methods_text = f"""# Methods Draft (Auto-Populated by EphysFlow v{__version__})
 
 ## Electrophysiological Signal Processing and Spike Sorting
-In-vivo extracellular recordings (n = {len(recs)} recordings; electrode topology: `{lock.get('electrode_type', 'unknown')}`; sorting mode: `{lock.get('sorting_mode', 'unknown')}`) were processed using **EphysFlow v{__version__}**. Channel health was assessed under QC profile `{qc_profile}` via DC-removed AC RMS, stationary MAD ratio screening, ADC stuck-sample/rail-clipping checks, finite-sample verification, and chunked band-aware artifact detection with closed-loop bad-channel demotion (artifact mask padding: {mask_pad_sec:g} s). Recordings were median-centered and masked artifact spans were silenced on the native continuous acquisition axis using smooth {taper_label} half-cosine tapers prior to bandpass filtering{bandpass_clause}. {ref_clause} LFP spectra were estimated on clean spans via `{psd_method}`{psd_fallback_note} (spatial re-referencing: `{lfp_reref}`; mains notch mode: `{notch_mode}`). Spike sorting was performed with `{sorter_name_str}`{sorter_extra_clause}. Spikes falling within masked intervals or within the {guard_label} segment-boundary guard were excluded from both counts and exposure denominators.
+In-vivo extracellular recordings (n = {len(recs)} recordings; electrode topology: `{lock.get('electrode_type', 'unknown')}`; sorting mode: `{lock.get('sorting_mode', 'unknown')}`) were processed using **EphysFlow v{__version__}**. Channel health was assessed under QC profile `{qc_profile}` via DC-removed AC RMS, stationary MAD ratio screening, ADC stuck-sample/rail-clipping checks, finite-sample verification, and chunked band-aware artifact detection with closed-loop bad-channel demotion (artifact mask padding: {mask_pad_sec:g} s). Recordings were median-centered and masked artifact spans were silenced on the native continuous acquisition axis using smooth {taper_label} half-cosine tapers. {filter_description} {ref_clause} LFP spectra were estimated on clean spans via `{psd_method}`{psd_fallback_note} (spatial re-referencing: `{lfp_reref}`; mains notch mode: `{notch_mode}`). Spike sorting was performed with `{sorter_name_str}`{sorter_extra_clause}. Spikes falling within masked intervals or within the {guard_label} segment-boundary guard were excluded from both counts and exposure denominators.
 
 ## Mandatory Manual Single-Unit Curation
-Automatic multi-metric screening (`strict_sua` / `usable_responsive`) served solely as candidate triage. Every candidate unit was manually inspected in {curation_iface} (reviewer(s): {', '.join(reviewers) or 'recorded in curation_status.json'}), yielding a total of {total_units} curated single units locked via SHA-256 checksums in `bundle_lock.json`.
+Automatic multi-metric screening (`strict_sua` / `usable_responsive`) served solely as candidate triage. {review_statement} {evidence_note}
 
 ## Statistical Inference
 All downstream analyses consumed the hash-locked `CanonicalEphysBundle` through guardrailed `ephysflow.downstream` primitives. Firing rates used exact mask- and guard-corrected `valid_duration_s` denominators on complete zero-preserving rectangular unit-by-window grids. Primary confirmatory inference aggregates unit and channel metrics within each recording and then averages with equal recording weight within each biological replicate (`animal_id`; declared experimental design: `{lock.get('experimental_design', 'unknown')}`).{phenotype_clause} Underpowered cohorts (`N < minimum_n_for_test`) were reported descriptively with effect sizes only; multiplicity was controlled within coherent hypothesis families using Benjamini–Hochberg FDR (`fdr_q_value`). Completed standard downstream recipes: {', '.join(recipe_names) or 'none yet'}.{power_warn_note}{mua_methods_note}{sub_animal_methods_note}{relock_methods_note}{stale_methods_note}
@@ -458,10 +664,11 @@ All downstream analyses consumed the hash-locked `CanonicalEphysBundle` through 
     rec_badge = _badge("LOCKED", "ok") if lock_ok else (
         _badge("PENDING RE-LOCK", "warn") if lock_state == "pending_relock" else _badge("UNLOCKED", "muted")
     )
+    count_display = str(total_units) if lock_ok else "Unverified"
     rec_rows = "".join(
         f"<tr><td><b>{escape(rid)}</b></td><td>{float(info.get('duration_s', 0))/60.0:.1f} min</td>"
         f"<td>{int(info.get('n_usable_channels', 0))}</td>"
-        f"<td>{int(info.get('n_curated_sua_units', 0))}</td>"
+        f"<td>{int(info.get('n_curated_sua_units', 0)) if lock_ok else 'Unverified'}</td>"
         f"<td>{rec_badge}</td></tr>"
         for rid, info in recs.items()
     )
@@ -496,16 +703,19 @@ All downstream analyses consumed the hash-locked `CanonicalEphysBundle` through 
 <div class="sub">Design: {escape(str(lock.get('experimental_design', '?')))} · Electrode: {escape(str(lock.get('electrode_type', '?')))} · Sorting Mode: {escape(str(lock.get('sorting_mode', '?')))} ({escape(str(lock.get('sorter', '?')))})</div>
 {sub_animal_banner_html}<div class="cards">
   <div class="card"><div class="k">Locked Recordings</div><div class="v">{len(recs)}</div></div>
-  <div class="card"><div class="k">Curated SUA Units</div><div class="v">{total_units}</div></div>
+  <div class="card"><div class="k">Included candidates</div><div class="v">{count_display}</div></div>
   <div class="card"><div class="k">Completed Recipes</div><div class="v">{len(recipe_names)}</div></div>
 {stale_card_html}  <div class="card"><div class="k">Bundle Status</div><div class="v">{'LOCKED' if lock_ok else ('PENDING RE-LOCK' if lock_state == 'pending_relock' else 'UNLOCKED')}</div></div>
 </div>
 <h2>1. Locked Cohort Overview (CanonicalEphysBundle)</h2>
-<table><thead><tr><th>Recording ID</th><th>Duration</th><th>Usable Channels</th><th>Curated SUA</th><th>SHA-256 Lock</th></tr></thead>
+<table><thead><tr><th>Recording ID</th><th>Duration</th><th>Usable Channels</th><th>Included candidates</th><th>SHA-256 Lock</th></tr></thead>
 <tbody>{rec_rows or '<tr><td colspan="5">bundle_lock.json is not locked yet</td></tr>'}</tbody></table>
+{evidence_table}
+<div class="sub">{escape(evidence_note)}</div>
 <h2>2. Standard Downstream Recipes</h2>
 <table><thead><tr><th>Recipe</th><th>Freshness Status</th><th>Bundle Hash Verification</th></tr></thead>
 <tbody>{"".join(recipe_rows_list) or '<tr><td colspan="3">No standard downstream recipes completed yet</td></tr>'}</tbody></table>
+{figures_html}
 <h2>3. Auto-Generated Methods Draft</h2>
 <pre>{escape(methods_text)}</pre>
 </div></body></html>
